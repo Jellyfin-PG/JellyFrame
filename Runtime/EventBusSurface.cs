@@ -70,14 +70,17 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
                 {
                     _logger.LogError(ex,
                         "[JellyFrame] Bus event '{Event}' handler in mod '{Mod}' threw",
-                        eventName, sub.ModId);
+                        SanitizeForLog(eventName), SanitizeForLog(sub.ModId));
                 }
             }
 
-            _logger.LogDebug("[JellyFrame] Bus [{From}] emitted '{Event}' → {N} handler(s)",
-                _modId, eventName, invoked);
+            _logger.LogDebug("[JellyFrame] Bus [{From}] emitted '{Event}' -> {N} handler(s)",
+                SanitizeForLog(_modId), SanitizeForLog(eventName), invoked);
             return invoked;
         }
+
+        private static string SanitizeForLog(string value)
+            => string.IsNullOrEmpty(value) ? string.Empty : value.Replace("\r", string.Empty).Replace("\n", string.Empty);
 
         public string On(string eventName, JsValue handler)
         {

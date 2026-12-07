@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Jellyfin.Plugin.JellyFrame.Services;
@@ -48,6 +50,13 @@ namespace Jellyfin.Plugin.JellyFrame.Controllers
         [Produces("application/wasm")]
         public async Task<IActionResult> GetFrontendWasm(string modId, string fileName)
         {
+            if (string.IsNullOrWhiteSpace(modId) || string.IsNullOrWhiteSpace(fileName) ||
+                modId.Contains("..", StringComparison.Ordinal) || fileName.Contains("..", StringComparison.Ordinal) ||
+                modId.IndexOfAny(new[] { '/', '\\' }) >= 0 || fileName.IndexOfAny(new[] { '/', '\\' }) >= 0)
+            {
+                return BadRequest();
+            }
+
             var config = Plugin.Instance?.Configuration;
             var paths = Plugin.Instance?.AppPaths;
             if (config == null || paths == null)
@@ -79,11 +88,16 @@ namespace Jellyfin.Plugin.JellyFrame.Controllers
             if (target == null)
                 return NotFound();
 
-            var safeModId = string.Concat((mod.Id ?? "mod").Split(Path.GetInvalidFileNameChars()));
-            var safeFile = string.Concat((fileName ?? "mod.wasm").Split(Path.GetInvalidFileNameChars()));
-            var cacheDir = Path.Combine(paths.DataPath, "JellyFrame", "wasm", safeModId);
+            var wasmRoot = Path.GetFullPath(Path.Combine(paths.DataPath, "JellyFrame", "wasm"));
+            var modHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(mod.Id ?? "mod")), 0, 8).ToLowerInvariant();
+            var fileHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(target.Url ?? fileName)), 0, 12).ToLowerInvariant();
+            var cacheDir = Path.GetFullPath(Path.Combine(wasmRoot, modHash));
+            var cachePath = Path.GetFullPath(Path.Combine(cacheDir, fileHash + ".wasm"));
+
+            if (!cachePath.StartsWith(wasmRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                return BadRequest();
+
             Directory.CreateDirectory(cacheDir);
-            var cachePath = Path.Combine(cacheDir, safeFile);
 
             byte[] bytes;
             if (System.IO.File.Exists(cachePath))
