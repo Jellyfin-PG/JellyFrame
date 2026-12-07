@@ -83,11 +83,11 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
                 var result = Run(request);
                 try
                 {
-                    lock (engine)
+                    lock (_engineLock)
                     {
-                        if (callback != null && !callback.IsNull() && !callback.IsUndefined())
-                            engine.Invoke(callback, Jint.Native.JsValue.Undefined,
-                                new[] { Jint.Native.JsValue.FromObject(engine, result) });
+                        if (_engine != null && callback != null && !callback.IsNull() && !callback.IsUndefined())
+                            _engine.Invoke(callback, Jint.Native.JsValue.Undefined,
+                                new[] { Jint.Native.JsValue.FromObject(_engine, result) });
                     }
                 }
                 catch { /* callback errors are non-fatal */ }
@@ -95,7 +95,12 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
         }
 
         private Engine _engine;
-        public void SetEngine(Engine engine) => _engine = engine;
+        private object _engineLock = new();
+        public void SetEngine(Engine engine, object engineLock = null)
+        {
+            _engine = engine;
+            if (engineLock != null) _engineLock = engineLock;
+        }
 
         private static HttpRequestMessage BuildRequest(
             HttpMethod method, string url, string body, object options)

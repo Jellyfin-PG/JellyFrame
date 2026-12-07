@@ -12,7 +12,7 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
 {
     public class RoutesSurface
     {
-        public record RouteHandler(string Method, string Path, string[] PatternParts, JsValue Handler);
+        public record RouteHandler(string Method, string Path, string[] PatternParts, JsValue Handler, Func<object, JsResponse, object> ClrHandler = null);
 
         private static readonly char[] SlashSeparator = new[] { '/' };
 
@@ -21,13 +21,18 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
 
         private readonly List<RouteHandler> _routes = new();
         private readonly List<JsValue> _middleware = new();
+        private readonly List<Action<object, JsResponse, Action>> _clrMiddleware = new();
         private readonly string _modId;
         private Engine _engine;
-        private readonly object _engineLock = new();
+        private object _engineLock = new();
 
         public RoutesSurface(string modId) => _modId = modId;
 
-        public void SetEngine(Engine engine) => _engine = engine;
+        public void SetEngine(Engine engine, object engineLock = null)
+        {
+            _engine = engine;
+            if (engineLock != null) _engineLock = engineLock;
+        }
 
         public string BasePath => "/JellyFrame/mods/" + _modId + "/api";
 
@@ -75,6 +80,41 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
         ///     next();
         ///   });
         /// </summary>
+        public void Get(string path, Func<object, JsResponse, object> handler)
+        {
+            var norm = Normalize(path);
+            _routes.Add(new RouteHandler("GET", norm, SplitPath(norm), null, handler));
+        }
+
+        public void Post(string path, Func<object, JsResponse, object> handler)
+        {
+            var norm = Normalize(path);
+            _routes.Add(new RouteHandler("POST", norm, SplitPath(norm), null, handler));
+        }
+
+        public void Put(string path, Func<object, JsResponse, object> handler)
+        {
+            var norm = Normalize(path);
+            _routes.Add(new RouteHandler("PUT", norm, SplitPath(norm), null, handler));
+        }
+
+        public void Delete(string path, Func<object, JsResponse, object> handler)
+        {
+            var norm = Normalize(path);
+            _routes.Add(new RouteHandler("DELETE", norm, SplitPath(norm), null, handler));
+        }
+
+        public void Patch(string path, Func<object, JsResponse, object> handler)
+        {
+            var norm = Normalize(path);
+            _routes.Add(new RouteHandler("PATCH", norm, SplitPath(norm), null, handler));
+        }
+
+        public void Use(Action<object, JsResponse, Action> handler)
+        {
+            if (handler != null) _clrMiddleware.Add(handler);
+        }
+
         public void Use(JsValue handler)
         {
             if (handler != null && !handler.IsNull() && !handler.IsUndefined())
@@ -86,8 +126,6 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
 
         public async Task<bool> TryHandleAsync(HttpContext context)
         {
-            if (_engine == null) return false;
-
             var requestPath = context.Request.Path.Value ?? string.Empty;
             var prefix = BasePath;
 
@@ -110,11 +148,35 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
                 var req = await BuildRequest(context, pathParams);
                 var res = new JsResponse(context);
 
-                var jsReq = JsValue.FromObject(_engine, req);
-                var jsRes = JsValue.FromObject(_engine, res);
+                if (route.ClrHandler != null)
+                {
+                    bool aborted = false;
+                    foreach (var mw in _clrMiddleware)
+                    {
+                        bool calledNext = false;
+                        mw(req, res, () => { calledNext = true; });
+                        if (!calledNext) { aborted = true; break; }
+                    }
+
+                    if (!aborted)
+                    {
+                        var result = route.ClrHandler(req, res);
+                        if (result is Task t) await t;
+                    }
+
+                    await res.FlushAsync();
+                    return true;
+                }
+
+                if (_engine == null) return false;
 
                 lock (_engineLock)
                 {
+                    if (_engine == null) return false;
+
+                    var jsReq = JsValue.FromObject(_engine, req);
+                    var jsRes = JsValue.FromObject(_engine, res);
+
                     // Run middleware chain first.
                     bool aborted = false;
                     foreach (var mw in _middleware)

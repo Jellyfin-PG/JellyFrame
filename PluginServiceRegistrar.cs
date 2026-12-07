@@ -23,6 +23,7 @@ namespace Jellyfin.Plugin.JellyFrame
 
             serviceCollection.AddHostedService<FileTransformationRegistrar>();
             serviceCollection.AddTransient<JellyFrameMiddleware>();
+            serviceCollection.AddSingleton<MediaBrowser.Model.Tasks.IScheduledTask, AutomationScheduledTask>();
         }
     }
 }

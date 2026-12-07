@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Data;
 using System.Dynamic;
 using System.IO;
 using System.Linq;
@@ -8,159 +7,117 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Jint;
 using Jint.Native;
+using LiteDB;
 using MediaBrowser.Common.Configuration;
-using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.JellyFrame.Runtime
 {
     /// <summary>
-    /// SQLite-backed database surface exposed to mods.
+    /// LiteDB-backed database surface exposed to mods.
     ///
     /// Two modes:
     ///
     ///   • Private (<c>jf.db</c>, requires <c>db</c> permission):
-    ///       Backed by <c>{DataPath}/JellyFrame/mods/{modId}/mod.db</c>.
+    ///       Backed by <c>{DataPath}/JellyFrame/mods/{modId}/mod.litedb</c>.
     ///       Completely isolated to the mod — no other mod can reach this file.
-    ///       Tables have NO automatic prefix in this mode; the isolation is
-    ///       physical (separate file) rather than logical.
     ///
     ///   • Shared (<c>jf.sharedDb</c>, requires <c>db.shared</c> permission):
-    ///       Backed by <c>{DataPath}/JellyFrame/jellyframe_shared.db</c>.
-    ///       Tables have NO automatic prefix — every mod with the permission
-    ///       sees the same tables.  Use this for large cross-mod datasets.
-    ///       Raw-SQL validation still applies (ATTACH/DETACH blocked, etc.)
-    ///       but table-ownership checks are skipped because sharing is the
-    ///       whole point.
+    ///       Backed by <c>{DataPath}/JellyFrame/jellyframe_shared.litedb</c>.
+    ///       Every mod with the permission sees the same collections.
     ///
     /// Three levels of API (same for both modes):
     ///
-    ///   1. Table helpers — no SQL required, covers the 80% case:
+    ///   1. Table/collection helpers — covers the 80% case:
     ///        jf.db.table('ratings').insert({ itemId: 'x', rating: 7.5 });
     ///        jf.db.table('ratings').find({ rating: 7.5 });
     ///
-    ///   2. Query builder — structured where-clauses, still no raw SQL:
+    ///   2. Query builder — structured where-clauses:
     ///        jf.db.query('ratings')
     ///             .where({ rating: { gt: 7 } })
     ///             .orderBy('rating', 'desc')
     ///             .limit(20)
     ///             .run();
     ///
-    ///   3. Raw SQL escape hatch — for anything the helpers can't express:
+    ///   3. LiteDB SQL escape hatch:
     ///        jf.db.exec("CREATE INDEX ...", []);
-    ///        jf.db.queryRaw("SELECT * FROM ratings WHERE ...", [param]);
+    ///        jf.db.queryRaw("SELECT $ FROM ratings WHERE ...", {});
     ///        jf.db.transaction(function() { ... });
     /// </summary>
     public sealed class DbSurface : IDisposable
     {
-        // ── per-file WAL-init guards ────────────────────────────────────────
-        // We use two separate guards so the private and shared files each get
-        // their WAL mode set exactly once, regardless of which mod opens first.
-        private static readonly object _privateOpenLock = new();
-        private static bool _privateWalInitialized = false;
-
-        private static readonly object _sharedOpenLock = new();
-        private static bool _sharedWalInitialized = false;
-
-        // ── instance fields ─────────────────────────────────────────────────
         private readonly string _modId;
         private readonly ILogger _logger;
-        private readonly SqliteConnection _conn;
-        private readonly object _connLock = new();
+        private readonly string _dbPath;
+        private readonly LiteDatabase _db;
+        private readonly object _txLock;
         private Engine _engine;
         private bool _disposed;
 
         public void SetEngine(Engine engine) => _engine = engine;
 
-        // Valid-identifier regex for table and column names (the mod-facing
-        // unprefixed names). Letters, digits, underscores; must not start
-        // with a digit. Prevents SQL injection via dynamic identifier paths.
         private static readonly Regex IdentRegex =
             new Regex("^[A-Za-z_][A-Za-z0-9_]*$", RegexOptions.Compiled);
 
-        /// <summary>Creates a private (per-mod namespaced) db surface.</summary>
+        /// <summary>Creates a private (per-mod isolated) db surface.</summary>
         public DbSurface(string modId, IApplicationPaths paths, ILogger logger)
             : this(modId, paths, logger, isShared: false) { }
 
-        /// <summary>
-        /// Creates either a private or shared db surface.
-        /// In shared mode the table prefix is empty and table-ownership
-        /// validation in raw SQL is skipped.
-        /// </summary>
+        /// <summary>Creates either a private or shared db surface.</summary>
         public DbSurface(string modId, IApplicationPaths paths, ILogger logger, bool isShared)
         {
-            _modId    = modId;
-            _logger   = logger;
+            _modId = modId;
+            _logger = logger;
 
-            string dbPath;
+            string legacySqlitePath;
             if (isShared)
             {
-                // Shared database: root of the JellyFrame data folder, accessible
-                // to any mod that holds the db.shared permission.
                 var dir = Path.Combine(paths.DataPath, "JellyFrame");
                 Directory.CreateDirectory(dir);
-                dbPath = Path.Combine(dir, "jellyframe_shared.db");
+                _dbPath = Path.Combine(dir, "jellyframe_shared.litedb");
+                legacySqlitePath = Path.Combine(dir, "jellyframe_shared.db");
             }
             else
             {
-                // Private database: isolated to this mod's own subdirectory.
-                // No other mod can reach this file at all.
-                var dir = Path.Combine(paths.DataPath, "JellyFrame", "mods", SanitizeModIdForPrefix(modId));
+                var dir = Path.Combine(paths.DataPath, "JellyFrame", "mods", SanitizeModId(modId));
                 Directory.CreateDirectory(dir);
-                dbPath = Path.Combine(dir, "mod.db");
+                _dbPath = Path.Combine(dir, "mod.litedb");
+                legacySqlitePath = Path.Combine(dir, "mod.db");
             }
 
-            _conn = new SqliteConnection("Data Source=" + dbPath);
-            _conn.Open();
-
-            // Apply per-connection and one-time WAL pragmas under the correct
-            // per-file lock.  We use two explicit branches because static
-            // readonly fields cannot be passed as ref in C#.
-            if (isShared)
-            {
-                lock (_sharedOpenLock)
-                    InitPragmas(ref _sharedWalInitialized);
-            }
-            else
-            {
-                lock (_privateOpenLock)
-                    InitPragmas(ref _privateWalInitialized);
-            }
+            (_db, _txLock) = LiteDbPool.Acquire(_dbPath, legacySqlitePath, _logger);
         }
+
+        internal LiteDatabase Database => _db;
+        internal object TxLock => _txLock;
 
         /// <summary>
         /// Schema migration helper. Tracks the current schema version in a
-        /// reserved <c>__jf_migrations</c> table and runs only the migration
+        /// reserved <c>__jf_migrations</c> collection and runs only the migration
         /// functions whose version number is higher than the stored version,
         /// in ascending order.
-        ///
-        /// JS usage:
-        ///   jf.db.migrate([
-        ///     { version: 1, up: function() { jf.db.exec('CREATE TABLE ...', []); } },
-        ///     { version: 2, up: function() { jf.db.exec('ALTER TABLE ...', []); } },
-        ///   ]);
-        ///
-        /// Returns the new schema version (or the current version if nothing ran).
         /// </summary>
         public int Migrate(object migrations)
         {
             if (_engine == null)
                 throw new InvalidOperationException("[JellyFrame] DbSurface.migrate() called before engine was bound.");
 
-            // Ensure the migrations meta-table exists.
-            const string createMeta =
-                "CREATE TABLE IF NOT EXISTS __jf_migrations (version INTEGER NOT NULL)";
-            ExecInternal(createMeta, null);
+            var metaCol = _db.GetCollection("__jf_migrations");
+            var metaDoc = metaCol.FindById("schema");
+            int current = metaDoc != null && metaDoc.ContainsKey("version")
+                ? metaDoc["version"].AsInt32
+                : 0;
 
-            // Read current version.
-            var rows = QueryInternal("SELECT version FROM __jf_migrations LIMIT 1", null);
-            int current = rows.Length > 0 && rows[0].TryGetValue("version", out var v)
-                ? Convert.ToInt32(v) : 0;
-            if (rows.Length == 0)
-                ExecInternal("INSERT INTO __jf_migrations (version) VALUES (0)", null);
+            if (metaDoc == null)
+            {
+                metaCol.Upsert(new BsonDocument
+                {
+                    ["_id"] = "schema",
+                    ["version"] = 0
+                });
+            }
 
-            // Parse the JS array of { version, up } objects.
-            var steps = new SortedDictionary<int, JsValue>();
+            var steps = new SortedDictionary<int, Action>();
             if (migrations is System.Collections.IList list)
             {
                 foreach (var item in list)
@@ -170,8 +127,19 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
                     if (!d.TryGetValue("version", out var ver) || ver == null) continue;
                     if (!d.TryGetValue("up", out var fn) || fn == null) continue;
                     if (!int.TryParse(ver.ToString(), out var vnum)) continue;
+
                     if (fn is JsValue jsv && !jsv.IsNull() && !jsv.IsUndefined())
-                        steps[vnum] = jsv;
+                    {
+                        steps[vnum] = () => _engine.Invoke(jsv, JsValue.Undefined, Array.Empty<JsValue>());
+                    }
+                    else if (fn is Func<JsValue, JsValue[], JsValue> jsFn)
+                    {
+                        steps[vnum] = () => jsFn(JsValue.Undefined, Array.Empty<JsValue>());
+                    }
+                    else if (fn is Action act)
+                    {
+                        steps[vnum] = act;
+                    }
                 }
             }
 
@@ -179,71 +147,59 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
             foreach (var step in steps)
             {
                 if (step.Key <= current) continue;
-                lock (_connLock)
+                lock (_txLock)
                 {
-                    using var tx = _conn.BeginTransaction(System.Data.IsolationLevel.Serializable);
+                    bool started = _db.BeginTrans();
                     try
                     {
-                        _engine.Invoke(step.Value, JsValue.Undefined, Array.Empty<JsValue>());
-                        ExecInternal("UPDATE __jf_migrations SET version = @v",
-                            new[] { new KeyValuePair<string, object>("@v", (object)step.Key) });
-                        tx.Commit();
+                        step.Value();
+                        metaCol.Upsert(new BsonDocument
+                        {
+                            ["_id"] = "schema",
+                            ["version"] = step.Key
+                        });
+                        if (started) _db.Commit();
                         newVersion = step.Key;
                     }
                     catch
                     {
-                        try { tx.Rollback(); } catch { }
+                        if (started)
+                        {
+                            try { _db.Rollback(); } catch { }
+                        }
                         throw;
                     }
                 }
             }
+
             return newVersion;
         }
+
         public DbTable Table(string name)
         {
             RequireValidIdentifier(name, "table name");
             return new DbTable(this, name);
         }
 
-        /// <summary>
-        /// Lists all tables in this surface's database file.
-        /// Private mode returns only tables in the mod's isolated file.
-        /// Shared mode returns all tables in the shared file.
-        /// </summary>
+        /// <summary>Lists all collections in this surface's database file.</summary>
         public string[] Tables()
-        {
-            const string sql = "SELECT name FROM sqlite_master WHERE type='table'";
-            var rows = QueryInternal(sql, null);
-            var result = new List<string>(rows.Length);
-            foreach (var r in rows)
-                if (r.TryGetValue("name", out var n) && n is string s) result.Add(s);
-            return result.ToArray();
-        }
+            => _db.GetCollectionNames().ToArray();
 
-        /// <summary>
-        /// Returns true if a mod-visible table exists.
-        /// </summary>
+        /// <summary>Returns true if a collection exists.</summary>
         public bool HasTable(string name)
         {
             RequireValidIdentifier(name, "table name");
-            return TableExists(name);
+            return _db.CollectionExists(name);
         }
 
-        /// <summary>
-        /// Drops a mod-visible table. Returns true if the table existed.
-        /// </summary>
+        /// <summary>Drops a collection. Returns true if it existed.</summary>
         public bool DropTable(string name)
         {
             RequireValidIdentifier(name, "table name");
-            if (!TableExists(name)) return false;
-            ExecInternal("DROP TABLE " + QuoteIdent(InternalTableName(name)), null);
-            return true;
+            return _db.DropCollection(name);
         }
 
-        /// <summary>
-        /// Start a fluent query against a mod-visible table. Call
-        /// <c>.run()</c> at the end to execute.
-        /// </summary>
+        /// <summary>Start a fluent query against a collection.</summary>
         public DbQuery Query(string tableName)
         {
             RequireValidIdentifier(tableName, "table name");
@@ -251,44 +207,82 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
         }
 
         /// <summary>
-        /// Execute a statement that returns no rows (DDL, INSERT, UPDATE,
-        /// DELETE). Parameters are positional: use <c>?</c> in SQL, pass a
-        /// plain JS array or a single value.
+        /// Execute a LiteDB SQL statement. Common SQLite-only boilerplate
+        /// (<c>CREATE TABLE</c>, <c>ALTER TABLE</c>, <c>PRAGMA</c>) is
+        /// treated as a safe no-op for backwards compatibility.
         /// </summary>
         public void Exec(string sql, object parameters = null)
         {
-            ValidateRawSql(sql);
-            ExecInternal(sql, BindParams(parameters));
+            if (string.IsNullOrWhiteSpace(sql))
+                throw new ArgumentException("SQL must not be empty.");
+
+            if (IsLegacySqliteNoOp(sql))
+            {
+                _logger?.LogDebug("[JellyFrame] Mod '{Id}' issued legacy SQLite statement ignored by LiteDB: {Sql}", _modId, sql);
+                return;
+            }
+
+            using var reader = _db.Execute(RewritePositionalPlaceholders(sql), BindParams(parameters));
+            while (reader.Read()) { }
         }
 
-        /// <summary>
-        /// Execute a write statement and return a summary.
-        /// </summary>
+        /// <summary>Execute a write statement and return a summary.</summary>
         public object Run(string sql, object parameters = null)
         {
-            ValidateRawSql(sql);
-            return RunInternal(sql, BindParams(parameters));
+            if (string.IsNullOrWhiteSpace(sql))
+                throw new ArgumentException("SQL must not be empty.");
+
+            if (IsLegacySqliteNoOp(sql))
+                return new { rowsAffected = 0, lastInsertId = 0L };
+
+            using var reader = _db.Execute(RewritePositionalPlaceholders(sql), BindParams(parameters));
+            int count = 0;
+            while (reader.Read()) count++;
+            return new { rowsAffected = count, lastInsertId = 0L };
         }
 
-        /// <summary>
-        /// Execute a SELECT and return all rows as plain objects
-        /// (column name → value).
-        /// </summary>
+        /// <summary>Execute a query and return all rows as plain objects.</summary>
         public object[] QueryRaw(string sql, object parameters = null)
         {
-            ValidateRawSql(sql);
-            var rows = QueryInternal(sql, BindParams(parameters));
-            return RowsToJsArray(rows);
+            if (string.IsNullOrWhiteSpace(sql))
+                throw new ArgumentException("SQL must not be empty.");
+
+            var trimmed = sql.TrimStart();
+            if (trimmed.StartsWith("PRAGMA", StringComparison.OrdinalIgnoreCase))
+                return Array.Empty<object>();
+
+            if (trimmed.IndexOf("sqlite_master", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return _db.GetCollectionNames()
+                    .Select(n =>
+                    {
+                        var exp = new ExpandoObject();
+                        ((IDictionary<string, object>)exp)["name"] = n;
+                        return (object)exp;
+                    })
+                    .ToArray();
+            }
+
+            using var reader = _db.Execute(RewritePositionalPlaceholders(sql), BindParams(parameters));
+            var rows = new List<object>();
+            while (reader.Read())
+            {
+                var current = reader.Current;
+                if (current != null && current.IsDocument)
+                    rows.Add(DocToJsObject(current.AsDocument));
+                else
+                {
+                    var exp = new ExpandoObject();
+                    ((IDictionary<string, object>)exp)["value"] = BsonToClr(current);
+                    rows.Add(exp);
+                }
+            }
+            return rows.ToArray();
         }
 
         /// <summary>
-        /// Run a JavaScript function inside a transaction. Commits on success;
-        /// rolls back if the function throws. The function's return value is
-        /// returned from transaction().
-        ///
-        /// Uses BEGIN IMMEDIATE so the write lock is acquired up front rather
-        /// than on first write (which avoids a class of BUSY errors even
-        /// when busy_timeout is set).
+        /// Run a JavaScript function inside a LiteDB transaction. Commits on
+        /// success; rolls back if the function throws.
         /// </summary>
         public object Transaction(JsValue fn)
         {
@@ -298,171 +292,34 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
                 throw new InvalidOperationException(
                     "[JellyFrame] DbSurface has no Jint engine bound; cannot invoke transaction body.");
 
-            lock (_connLock)
+            lock (_txLock)
             {
-                using var tx = _conn.BeginTransaction(IsolationLevel.Serializable);
+                bool started = _db.BeginTrans();
                 try
                 {
                     var jsResult = _engine.Invoke(fn, JsValue.Undefined, Array.Empty<JsValue>());
-                    tx.Commit();
+                    if (started) _db.Commit();
                     return jsResult.IsUndefined() || jsResult.IsNull()
                         ? null
                         : jsResult.ToObject();
                 }
                 catch
                 {
-                    try { tx.Rollback(); } catch { }
+                    if (started)
+                    {
+                        try { _db.Rollback(); } catch { }
+                    }
                     throw;
                 }
             }
         }
 
-        internal string InternalTableName(string modVisibleName) => modVisibleName;
+        internal bool CollectionExists(string name) => _db.CollectionExists(name);
 
-        internal bool TableExists(string modVisibleName)
-        {
-            const string sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=@n";
-            var full = InternalTableName(modVisibleName);
-            var rows = QueryInternal(sql, new[] { new KeyValuePair<string, object>("@n", full) });
-            return rows.Length > 0;
-        }
+        internal ILiteCollection<BsonDocument> GetCollection(string name)
+            => _db.GetCollection(name, BsonAutoId.Int64);
 
-        internal string[] TableColumns(string modVisibleName)
-        {
-            var full = InternalTableName(modVisibleName);
-            // table_info takes a table name directly; can't be parameterized.
-            // Use a quoted identifier built from our own validated prefix.
-            var sql = "PRAGMA table_info(" + QuoteIdent(full) + ")";
-            var rows = QueryInternal(sql, null);
-            var cols = new List<string>(rows.Length);
-            foreach (var r in rows)
-                if (r.TryGetValue("name", out var n) && n is string s) cols.Add(s);
-            return cols.ToArray();
-        }
-
-        internal void EnsureTable(string modVisibleName, IDictionary<string, object> sampleRow)
-        {
-            if (TableExists(modVisibleName))
-            {
-                // Add any new columns present on the sample row.
-                var existing = new HashSet<string>(TableColumns(modVisibleName), StringComparer.OrdinalIgnoreCase);
-                foreach (var kv in sampleRow)
-                {
-                    if (!IdentRegex.IsMatch(kv.Key))
-                        throw new ArgumentException("Invalid column name: '" + kv.Key + "'");
-                    if (existing.Contains(kv.Key)) continue;
-                    var alter = "ALTER TABLE " + QuoteIdent(InternalTableName(modVisibleName))
-                              + " ADD COLUMN " + QuoteIdent(kv.Key) + " " + InferSqliteType(kv.Value);
-                    ExecInternal(alter, null);
-                }
-                return;
-            }
-
-            var sb = new StringBuilder();
-            sb.Append("CREATE TABLE ").Append(QuoteIdent(InternalTableName(modVisibleName))).Append(" (");
-            bool first = true;
-            foreach (var kv in sampleRow)
-            {
-                if (!IdentRegex.IsMatch(kv.Key))
-                    throw new ArgumentException("Invalid column name: '" + kv.Key + "'");
-                if (!first) sb.Append(", ");
-                first = false;
-                sb.Append(QuoteIdent(kv.Key)).Append(' ').Append(InferSqliteType(kv.Value));
-            }
-            sb.Append(")");
-            ExecInternal(sb.ToString(), null);
-        }
-
-        internal Dictionary<string, object>[] QueryInternal(
-            string sql, IList<KeyValuePair<string, object>> parameters)
-        {
-            lock (_connLock)
-            {
-                using var cmd = _conn.CreateCommand();
-                cmd.CommandText = sql;
-                if (parameters != null)
-                    foreach (var p in parameters)
-                        cmd.Parameters.AddWithValue(p.Key, p.Value ?? DBNull.Value);
-
-                using var reader = cmd.ExecuteReader();
-                var results = new List<Dictionary<string, object>>();
-                while (reader.Read())
-                {
-                    var row = new Dictionary<string, object>(reader.FieldCount);
-                    for (int i = 0; i < reader.FieldCount; i++)
-                    {
-                        var val = reader.IsDBNull(i) ? null : reader.GetValue(i);
-                        row[reader.GetName(i)] = val;
-                    }
-                    results.Add(row);
-                }
-                return results.ToArray();
-            }
-        }
-
-        internal int ExecInternal(string sql, IList<KeyValuePair<string, object>> parameters)
-        {
-            lock (_connLock)
-            {
-                using var cmd = _conn.CreateCommand();
-                cmd.CommandText = sql;
-                if (parameters != null)
-                    foreach (var p in parameters)
-                        cmd.Parameters.AddWithValue(p.Key, p.Value ?? DBNull.Value);
-                return cmd.ExecuteNonQuery();
-            }
-        }
-
-        internal object RunInternal(string sql, IList<KeyValuePair<string, object>> parameters)
-        {
-            lock (_connLock)
-            {
-                using var cmd = _conn.CreateCommand();
-                cmd.CommandText = sql;
-                if (parameters != null)
-                    foreach (var p in parameters)
-                        cmd.Parameters.AddWithValue(p.Key, p.Value ?? DBNull.Value);
-                int rowsAffected = cmd.ExecuteNonQuery();
-
-                long lastId = 0;
-                using (var idCmd = _conn.CreateCommand())
-                {
-                    idCmd.CommandText = "SELECT last_insert_rowid()";
-                    var o = idCmd.ExecuteScalar();
-                    if (o != null && o != DBNull.Value)
-                        lastId = Convert.ToInt64(o);
-                }
-                return new { rowsAffected, lastInsertId = lastId };
-            }
-        }
-
-        // Quote a SQLite identifier by wrapping in double-quotes and escaping
-        // any internal double-quotes. Safe because we've already validated
-        // that the identifier passed RequireValidIdentifier or derives from
-        // the mod-id prefix (which is sanitized in SanitizeModIdForPrefix).
-        internal static string QuoteIdent(string ident)
-            => "\"" + ident.Replace("\"", "\"\"") + "\"";
-
-        // Convert a Dictionary<string,object> row to an ExpandoObject so the
-        // mod sees a proper JS object (dot-access, bracket-access, JSON.stringify
-        // all work). Raw Dictionary<string,object> passed to JsValue.FromObject
-        // only gets bracket-access and JSON.stringify is broken in Jint.
-        internal static ExpandoObject RowToJsObject(Dictionary<string, object> row)
-        {
-            var exp = new ExpandoObject();
-            var expDict = (IDictionary<string, object>)exp;
-            foreach (var kv in row) expDict[kv.Key] = kv.Value;
-            return exp;
-        }
-
-        internal static object[] RowsToJsArray(Dictionary<string, object>[] rows)
-        {
-            var result = new object[rows.Length];
-            for (int i = 0; i < rows.Length; i++) result[i] = RowToJsObject(rows[i]);
-            return result;
-        }
-
-        private static void RequireValidIdentifier(string s, string kind)
+        internal static void RequireValidIdentifier(string s, string kind)
         {
             if (string.IsNullOrWhiteSpace(s))
                 throw new ArgumentException(kind + " must not be empty.");
@@ -471,207 +328,212 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
                     "Invalid " + kind + ": '" + s + "'. Only letters, digits and underscores; must not start with a digit.");
         }
 
-        // ────────────────────────────────────────────────────────────────
-        // Parameter binding: accept IDictionary (C#), IList (JS array),
-        // ObjectInstance (JS object), or a single scalar
-        // ────────────────────────────────────────────────────────────────
-
-        internal static IList<KeyValuePair<string, object>> BindParams(object parameters)
+        internal static BsonDocument BindParams(object parameters)
         {
-            if (parameters == null) return null;
+            var doc = new BsonDocument();
+            if (parameters == null) return doc;
 
-            // JS array → positional params named @p0, @p1, ...
             if (parameters is System.Collections.IList list && !(parameters is string))
             {
-                var result = new List<KeyValuePair<string, object>>(list.Count);
                 for (int i = 0; i < list.Count; i++)
-                    result.Add(new KeyValuePair<string, object>("@p" + i, CoerceJsValue(list[i])));
-                return result;
+                {
+                    var val = ToBsonValue(list[i]);
+                    doc["p" + i] = val;
+                    doc[i.ToString()] = val;
+                }
+                return doc;
             }
 
-            // JS object or C# dict → named params
             if (parameters is IDictionary<string, object> dict)
             {
-                var result = new List<KeyValuePair<string, object>>(dict.Count);
                 foreach (var kv in dict)
                 {
-                    var name = kv.Key.StartsWith("@") ? kv.Key : "@" + kv.Key;
-                    result.Add(new KeyValuePair<string, object>(name, CoerceJsValue(kv.Value)));
+                    var key = kv.Key.TrimStart('@');
+                    doc[key] = ToBsonValue(kv.Value);
                 }
-                return result;
+                return doc;
             }
 
             if (parameters is Jint.Native.Object.ObjectInstance jsObj)
             {
-                var result = new List<KeyValuePair<string, object>>();
                 foreach (var prop in jsObj.GetOwnProperties())
                 {
-                    var key = prop.Key.ToString();
-                    var name = key.StartsWith("@") ? key : "@" + key;
-                    result.Add(new KeyValuePair<string, object>(name, CoerceJsValue(prop.Value.Value?.ToObject())));
+                    var key = prop.Key.ToString().TrimStart('@');
+                    doc[key] = ToBsonValue(prop.Value.Value?.ToObject());
                 }
-                return result;
+                return doc;
             }
 
-            // Single scalar → single @p0
-            return new List<KeyValuePair<string, object>>
-            {
-                new KeyValuePair<string, object>("@p0", CoerceJsValue(parameters))
-            };
+            var scalar = ToBsonValue(parameters);
+            doc["p0"] = scalar;
+            doc["0"] = scalar;
+            return doc;
         }
 
-        // Translate a JS/CLR value into something SQLite can bind. SQLite
-        // natively handles string/long/double/byte[]/bool/null; anything
-        // else falls back to ToString for safety.
-        internal static object CoerceJsValue(object v)
+        internal static BsonValue ToBsonValue(object v)
         {
-            if (v == null) return DBNull.Value;
-            if (v is string) return v;
-            if (v is bool b) return b ? 1L : 0L;
-            if (v is byte[]) return v;
-            if (v is sbyte or short or int or long or byte or ushort or uint or ulong)
-                return Convert.ToInt64(v);
-            if (v is float or double or decimal) return Convert.ToDouble(v);
-            if (v is DateTime dt) return dt.ToString("o");
-            return v.ToString();
-        }
+            if (v == null || v == DBNull.Value) return BsonValue.Null;
+            if (v is BsonValue bv) return bv;
+            if (v is bool b) return new BsonValue(b);
+            if (v is string s) return new BsonValue(s);
+            if (v is byte[] bytes) return new BsonValue(bytes);
+            if (v is DateTime dt) return new BsonValue(dt);
+            if (v is Guid g) return new BsonValue(g);
+            if (v is sbyte or short or int or long or byte or ushort or uint)
+                return new BsonValue(Convert.ToInt64(v));
+            if (v is ulong ul)
+                return ul <= long.MaxValue ? new BsonValue((long)ul) : new BsonValue(Convert.ToDouble(ul));
+            if (v is float or double or decimal)
+                return new BsonValue(Convert.ToDouble(v));
 
-        internal static string InferSqliteType(object v)
-        {
-            if (v == null) return "TEXT";
-            if (v is bool) return "INTEGER";
-            if (v is byte[]) return "BLOB";
-            if (v is sbyte or short or int or long or byte or ushort or uint or ulong)
-                return "INTEGER";
-            if (v is float or double or decimal) return "REAL";
-            return "TEXT";
-        }
-
-        private static readonly string[] BannedKeywords = new[]
-        {
-            "ATTACH",
-            "DETACH",
-        };
-
-        // Pragmas we allow mods to issue. Everything else is rejected.
-        private static readonly HashSet<string> AllowedPragmas =
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            if (v is Jint.Native.JsValue jsv)
             {
-                "table_info", "index_list", "index_info", "foreign_key_list",
-                "user_version"
-            };
-
-        internal void ValidateRawSql(string sql)
-        {
-            if (string.IsNullOrWhiteSpace(sql))
-                throw new ArgumentException("SQL must not be empty.");
-
-            // Strip line/block comments and string/identifier literals so we
-            // check keywords against real tokens only, not strings like
-            // 'ATTACH' inside quotes.
-            var stripped = StripCommentsAndLiterals(sql).ToUpperInvariant();
-
-            foreach (var kw in BannedKeywords)
-            {
-                if (Regex.IsMatch(stripped, "\\b" + kw + "\\b"))
-                    throw new InvalidOperationException(
-                        "[JellyFrame] mod '" + _modId + "' tried to use forbidden SQL keyword '" + kw + "'");
+                if (jsv.IsNull() || jsv.IsUndefined()) return BsonValue.Null;
+                return ToBsonValue(jsv.ToObject());
             }
 
-            // PRAGMA: extract the pragma name and whitelist-check.
-            var pragmaMatch = Regex.Match(stripped, "\\bPRAGMA\\s+([A-Z_][A-Z0-9_]*)", RegexOptions.IgnoreCase);
-            if (pragmaMatch.Success)
+            if (v is IDictionary<string, object> dict)
+                return DictToBsonDocument(dict);
+
+            if (v is Jint.Native.Object.ObjectInstance jsObj)
+                return JsObjToBsonDocument(jsObj);
+
+            if (v is System.Collections.IList list)
             {
-                var pragmaName = pragmaMatch.Groups[1].Value;
-                if (!AllowedPragmas.Contains(pragmaName))
-                    throw new InvalidOperationException(
-                        "[JellyFrame] mod '" + _modId + "' tried to issue restricted PRAGMA '" + pragmaName + "'");
+                var arr = new BsonArray(list.Count);
+                foreach (var item in list)
+                    arr.Add(ToBsonValue(item));
+                return arr;
             }
 
+            return new BsonValue(v.ToString());
         }
 
-        // Replace SQL string literals, identifier literals, line comments
-        // and block comments with spaces of the same length. Keeps offsets
-        // stable but makes keyword scanning safe from "false hits" inside
-        // user data.
-        private static string StripCommentsAndLiterals(string sql)
+        internal static BsonDocument DictToBsonDocument(IDictionary<string, object> dict)
         {
-            var sb = new StringBuilder(sql.Length);
-            int i = 0;
-            while (i < sql.Length)
+            var doc = new BsonDocument();
+            foreach (var kv in dict)
+                doc[kv.Key] = ToBsonValue(kv.Value);
+            return doc;
+        }
+
+        internal static BsonDocument JsObjToBsonDocument(Jint.Native.Object.ObjectInstance jsObj)
+        {
+            var doc = new BsonDocument();
+            foreach (var prop in jsObj.GetOwnProperties())
+                doc[prop.Key.ToString()] = ToBsonValue(prop.Value.Value?.ToObject());
+            return doc;
+        }
+
+        internal static object BsonToClr(BsonValue val)
+        {
+            if (val == null || val.IsNull) return null;
+            switch (val.Type)
+            {
+                case BsonType.Boolean: return val.AsBoolean;
+                case BsonType.Int32: return (long)val.AsInt32;
+                case BsonType.Int64: return val.AsInt64;
+                case BsonType.Double: return val.AsDouble;
+                case BsonType.Decimal: return (double)val.AsDecimal;
+                case BsonType.String: return val.AsString;
+                case BsonType.Binary: return val.AsBinary;
+                case BsonType.DateTime: return val.AsDateTime;
+                case BsonType.ObjectId: return val.AsObjectId.ToString();
+                case BsonType.Guid: return val.AsGuid.ToString();
+                case BsonType.Document: return DocToJsObject(val.AsDocument);
+                case BsonType.Array:
+                    var arr = val.AsArray;
+                    var result = new object[arr.Count];
+                    for (int i = 0; i < arr.Count; i++)
+                        result[i] = BsonToClr(arr[i]);
+                    return result;
+                default:
+                    return val.RawValue;
+            }
+        }
+
+        internal static ExpandoObject DocToJsObject(BsonDocument doc, IReadOnlyCollection<string> selectCols = null)
+        {
+            var exp = new ExpandoObject();
+            var expDict = (IDictionary<string, object>)exp;
+            if (doc == null) return exp;
+
+            if (selectCols != null && selectCols.Count > 0)
+            {
+                foreach (var col in selectCols)
+                {
+                    expDict[col] = doc.TryGetValue(col, out var v) ? BsonToClr(v) : null;
+                }
+                return exp;
+            }
+
+            foreach (var kv in doc)
+                expDict[kv.Key] = BsonToClr(kv.Value);
+            return exp;
+        }
+
+        internal static object[] DocsToJsArray(IEnumerable<BsonDocument> docs, IReadOnlyCollection<string> selectCols = null)
+        {
+            var list = new List<object>();
+            foreach (var doc in docs)
+                list.Add(DocToJsObject(doc, selectCols));
+            return list.ToArray();
+        }
+
+        private static bool IsLegacySqliteNoOp(string sql)
+        {
+            var trimmed = sql.TrimStart();
+            return trimmed.StartsWith("CREATE TABLE", StringComparison.OrdinalIgnoreCase)
+                || trimmed.StartsWith("ALTER TABLE", StringComparison.OrdinalIgnoreCase)
+                || trimmed.StartsWith("PRAGMA", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string RewritePositionalPlaceholders(string sql)
+        {
+            if (sql.IndexOf('?') < 0) return sql;
+
+            var sb = new StringBuilder(sql.Length + 8);
+            int idx = 0;
+            bool inSingleQuote = false;
+            bool inDoubleQuote = false;
+
+            for (int i = 0; i < sql.Length; i++)
             {
                 char c = sql[i];
-
-                // Line comment: -- ... \n
-                if (c == '-' && i + 1 < sql.Length && sql[i + 1] == '-')
+                if (c == '\'' && !inDoubleQuote)
                 {
-                    sb.Append("  ");
-                    i += 2;
-                    while (i < sql.Length && sql[i] != '\n') { sb.Append(' '); i++; }
-                    continue;
-                }
-
-                // Block comment: /* ... */
-                if (c == '/' && i + 1 < sql.Length && sql[i + 1] == '*')
-                {
-                    sb.Append("  ");
-                    i += 2;
-                    while (i + 1 < sql.Length && !(sql[i] == '*' && sql[i + 1] == '/'))
+                    sb.Append(c);
+                    if (inSingleQuote && i + 1 < sql.Length && sql[i + 1] == '\'')
                     {
-                        sb.Append(' ');
-                        i++;
+                        sb.Append(sql[++i]);
                     }
-                    if (i + 1 < sql.Length) { sb.Append("  "); i += 2; }
-                    continue;
-                }
-
-                // String literal: '...''...' (SQL '' escape)
-                if (c == '\'')
-                {
-                    sb.Append(' ');
-                    i++;
-                    while (i < sql.Length)
+                    else
                     {
-                        if (sql[i] == '\'')
-                        {
-                            if (i + 1 < sql.Length && sql[i + 1] == '\'')
-                            {
-                                sb.Append("  ");
-                                i += 2;
-                                continue;
-                            }
-                            sb.Append(' ');
-                            i++;
-                            break;
-                        }
-                        sb.Append(' ');
-                        i++;
+                        inSingleQuote = !inSingleQuote;
                     }
                     continue;
                 }
 
-                // Identifier literal: "..." (double-quoted) or [...] or `...`
-                if (c == '"' || c == '[' || c == '`')
+                if (c == '"' && !inSingleQuote)
                 {
-                    char closer = c == '[' ? ']' : c;
-                    sb.Append(' ');
-                    i++;
-                    while (i < sql.Length && sql[i] != closer) { sb.Append(' '); i++; }
-                    if (i < sql.Length) { sb.Append(' '); i++; }
+                    inDoubleQuote = !inDoubleQuote;
+                    sb.Append(c);
+                    continue;
+                }
+
+                if (c == '?' && !inSingleQuote && !inDoubleQuote)
+                {
+                    sb.Append("@p").Append(idx++);
                     continue;
                 }
 
                 sb.Append(c);
-                i++;
             }
+
             return sb.ToString();
         }
 
-        // ModIds allow hyphens in JellyFrame; SQL identifiers don't like
-        // them in unquoted contexts. Map '-' to '_' so the prefix is safe
-        // to embed. Since the result still goes through QuoteIdent in
-        // dynamic-name contexts this is belt-and-suspenders.
-        private static string SanitizeModIdForPrefix(string modId)
+        private static string SanitizeModId(string modId)
         {
             if (string.IsNullOrEmpty(modId)) return "unknown";
             var sb = new StringBuilder(modId.Length);
@@ -680,223 +542,154 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
             return sb.ToString();
         }
 
-        // Applies per-connection PRAGMAs and, on first call per database file,
-        // the one-time WAL/synchronous settings.  Must be called while holding
-        // the appropriate per-file lock.
-        private void InitPragmas(ref bool walInitialized)
-        {
-            using (var cmd = _conn.CreateCommand())
-            {
-                cmd.CommandText = "PRAGMA busy_timeout=5000;";
-                cmd.ExecuteNonQuery();
-            }
-            using (var cmd = _conn.CreateCommand())
-            {
-                cmd.CommandText = "PRAGMA foreign_keys=ON;";
-                cmd.ExecuteNonQuery();
-            }
-
-            if (!walInitialized)
-            {
-                using (var cmd = _conn.CreateCommand())
-                {
-                    cmd.CommandText = "PRAGMA journal_mode=WAL;";
-                    using (var reader = cmd.ExecuteReader())
-                        while (reader.Read()) { /* drain */ }
-                }
-                using (var cmd = _conn.CreateCommand())
-                {
-                    cmd.CommandText = "PRAGMA synchronous=NORMAL;";
-                    cmd.ExecuteNonQuery();
-                }
-                walInitialized = true;
-            }
-        }
-
         public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
-            try
-            {
-                lock (_connLock)
-                {
-                    _conn?.Close();
-                    _conn?.Dispose();
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger?.LogWarning(ex, "[JellyFrame] Error disposing db connection for mod '{Id}'", _modId);
-            }
+            LiteDbPool.Release(_dbPath);
         }
     }
 
     public sealed class DbTable
     {
         private readonly DbSurface _db;
-        private readonly string _name; // mod-visible, unprefixed
+        private readonly string _name;
 
         internal DbTable(DbSurface db, string name) { _db = db; _name = name; }
 
         public string Name => _name;
 
-        /// <summary>Insert one row. Auto-creates the table on first call.</summary>
+        /// <summary>Insert one document. Auto-creates the collection on first call.</summary>
         public object Insert(object row)
         {
             var dict = ToDict(row);
             if (dict.Count == 0)
                 throw new ArgumentException("Row has no fields.");
-            _db.EnsureTable(_name, dict);
 
-            var cols = new List<string>();
-            var placeholders = new List<string>();
-            var ps = new List<KeyValuePair<string, object>>();
-            int i = 0;
-            foreach (var kv in dict)
-            {
-                cols.Add(DbSurface.QuoteIdent(kv.Key));
-                placeholders.Add("@v" + i);
-                ps.Add(new KeyValuePair<string, object>("@v" + i, DbSurface.CoerceJsValue(kv.Value)));
-                i++;
-            }
-            var sql = "INSERT INTO " + DbSurface.QuoteIdent(_db.InternalTableName(_name))
-                    + " (" + string.Join(", ", cols) + ") VALUES (" + string.Join(", ", placeholders) + ")";
-            return _db.RunInternal(sql, ps);
+            var doc = DbSurface.DictToBsonDocument(dict);
+            var col = _db.GetCollection(_name);
+            var id = col.Insert(doc);
+            long lastId = id != null && id.IsNumber ? id.AsInt64 : 0L;
+            return new { rowsAffected = 1, lastInsertId = lastId };
         }
 
         /// <summary>
-        /// Insert-or-replace. <c>options.on</c> is an array of column names
-        /// that identify a row; when a row with matching values exists,
-        /// non-conflict columns are updated.
+        /// Insert-or-replace. <c>options.on</c> is an array of field names
+        /// that identify a document; when a matching document exists,
+        /// non-conflict fields are updated.
         /// </summary>
         public object Upsert(object row, object options = null)
         {
             var dict = ToDict(row);
             if (dict.Count == 0) throw new ArgumentException("Row has no fields.");
-            _db.EnsureTable(_name, dict);
 
+            var col = _db.GetCollection(_name);
             var conflictCols = ExtractConflictCols(options);
+
             if (conflictCols.Count == 0)
             {
-                // Fall back to primary-key-based REPLACE.
-                var cols = new List<string>();
-                var placeholders = new List<string>();
-                var ps = new List<KeyValuePair<string, object>>();
-                int i = 0;
-                foreach (var kv in dict)
+                var doc = DbSurface.DictToBsonDocument(dict);
+                bool inserted = col.Upsert(doc);
+                var id = doc.TryGetValue("_id", out var idVal) && idVal.IsNumber ? idVal.AsInt64 : 0L;
+                return new { rowsAffected = 1, lastInsertId = id, inserted };
+            }
+
+            lock (_db.TxLock)
+            {
+                if (conflictCols.Count == 1)
+                    col.EnsureIndex(conflictCols[0], unique: true);
+
+                var matchFilter = new Dictionary<string, object>(conflictCols.Count, StringComparer.OrdinalIgnoreCase);
+                foreach (var c in conflictCols)
                 {
-                    cols.Add(DbSurface.QuoteIdent(kv.Key));
-                    placeholders.Add("@v" + i);
-                    ps.Add(new KeyValuePair<string, object>("@v" + i, DbSurface.CoerceJsValue(kv.Value)));
-                    i++;
+                    dict.TryGetValue(c, out var val);
+                    matchFilter[c] = val;
                 }
-                var sql = "INSERT OR REPLACE INTO " + DbSurface.QuoteIdent(_db.InternalTableName(_name))
-                        + " (" + string.Join(", ", cols) + ") VALUES (" + string.Join(", ", placeholders) + ")";
-                return _db.RunInternal(sql, ps);
+
+                var expr = BuildWhereExpression(matchFilter);
+                var existing = expr != null ? col.FindOne(expr) : null;
+
+                if (existing != null)
+                {
+                    foreach (var kv in dict)
+                    {
+                        if (string.Equals(kv.Key, "_id", StringComparison.OrdinalIgnoreCase)) continue;
+                        existing[kv.Key] = DbSurface.ToBsonValue(kv.Value);
+                    }
+                    col.Update(existing);
+                    long existingId = existing.TryGetValue("_id", out var idVal) && idVal.IsNumber ? idVal.AsInt64 : 0L;
+                    return new { rowsAffected = 1, lastInsertId = existingId };
+                }
+
+                var newDoc = DbSurface.DictToBsonDocument(dict);
+                var newId = col.Insert(newDoc);
+                long insertedId = newId != null && newId.IsNumber ? newId.AsInt64 : 0L;
+                return new { rowsAffected = 1, lastInsertId = insertedId };
             }
-
-            // Ensure a unique index exists on the conflict columns so
-            // ON CONFLICT can fire.
-            EnsureUniqueIndex(conflictCols);
-
-            var allCols = new List<string>();
-            var allPh = new List<string>();
-            var allPs = new List<KeyValuePair<string, object>>();
-            int idx = 0;
-            foreach (var kv in dict)
-            {
-                allCols.Add(DbSurface.QuoteIdent(kv.Key));
-                allPh.Add("@v" + idx);
-                allPs.Add(new KeyValuePair<string, object>("@v" + idx, DbSurface.CoerceJsValue(kv.Value)));
-                idx++;
-            }
-
-            var updateAssigns = new List<string>();
-            foreach (var kv in dict)
-            {
-                if (conflictCols.Contains(kv.Key, StringComparer.OrdinalIgnoreCase)) continue;
-                updateAssigns.Add(
-                    DbSurface.QuoteIdent(kv.Key) + "=excluded." + DbSurface.QuoteIdent(kv.Key));
-            }
-
-            var sb = new StringBuilder();
-            sb.Append("INSERT INTO ").Append(DbSurface.QuoteIdent(_db.InternalTableName(_name)))
-              .Append(" (").Append(string.Join(", ", allCols)).Append(")")
-              .Append(" VALUES (").Append(string.Join(", ", allPh)).Append(")")
-              .Append(" ON CONFLICT (")
-              .Append(string.Join(", ", conflictCols.Select(DbSurface.QuoteIdent)))
-              .Append(")");
-            if (updateAssigns.Count > 0)
-                sb.Append(" DO UPDATE SET ").Append(string.Join(", ", updateAssigns));
-            else
-                sb.Append(" DO NOTHING");
-
-            return _db.RunInternal(sb.ToString(), allPs);
         }
 
         public object[] Find(object where = null)
         {
-            if (!_db.TableExists(_name)) return Array.Empty<object>();
-            var (sql, ps) = BuildSelect("*", where, null, null, null);
-            var rows = _db.QueryInternal(sql, ps);
-            return DbSurface.RowsToJsArray(rows);
+            if (!_db.CollectionExists(_name)) return Array.Empty<object>();
+            var col = _db.GetCollection(_name);
+            var expr = BuildWhereExpression(where);
+            var docs = expr != null ? col.Find(expr) : col.FindAll();
+            return DbSurface.DocsToJsArray(docs);
         }
 
         public object FindOne(object where = null)
         {
-            if (!_db.TableExists(_name)) return null;
-            var (sql, ps) = BuildSelect("*", where, null, null, 1);
-            var rows = _db.QueryInternal(sql, ps);
-            return rows.Length > 0 ? (object)DbSurface.RowToJsObject(rows[0]) : null;
+            if (!_db.CollectionExists(_name)) return null;
+            var col = _db.GetCollection(_name);
+            var expr = BuildWhereExpression(where);
+            var doc = expr != null ? col.FindOne(expr) : col.FindAll().FirstOrDefault();
+            return doc != null ? (object)DbSurface.DocToJsObject(doc) : null;
         }
 
         public object Update(object where, object patch)
         {
-            if (!_db.TableExists(_name))
+            if (!_db.CollectionExists(_name))
                 return new { rowsAffected = 0, lastInsertId = 0L };
+
             var patchDict = ToDict(patch);
             if (patchDict.Count == 0) throw new ArgumentException("Patch has no fields.");
 
-            var setClauses = new List<string>();
-            var ps = new List<KeyValuePair<string, object>>();
-            int i = 0;
-            foreach (var kv in patchDict)
+            var col = _db.GetCollection(_name);
+            var expr = BuildWhereExpression(where);
+            var docs = (expr != null ? col.Find(expr) : col.FindAll()).ToList();
+            if (docs.Count == 0)
+                return new { rowsAffected = 0, lastInsertId = 0L };
+
+            foreach (var doc in docs)
             {
-                setClauses.Add(DbSurface.QuoteIdent(kv.Key) + "=@s" + i);
-                ps.Add(new KeyValuePair<string, object>("@s" + i, DbSurface.CoerceJsValue(kv.Value)));
-                i++;
+                foreach (var kv in patchDict)
+                {
+                    if (string.Equals(kv.Key, "_id", StringComparison.OrdinalIgnoreCase)) continue;
+                    doc[kv.Key] = DbSurface.ToBsonValue(kv.Value);
+                }
             }
 
-            var (whereSql, wherePs) = BuildWhere(where, ref i);
-            foreach (var p in wherePs) ps.Add(p);
-
-            var sql = "UPDATE " + DbSurface.QuoteIdent(_db.InternalTableName(_name))
-                    + " SET " + string.Join(", ", setClauses)
-                    + whereSql;
-            return _db.RunInternal(sql, ps);
+            int updated = col.Update(docs);
+            return new { rowsAffected = updated, lastInsertId = 0L };
         }
 
         public object Delete(object where = null)
         {
-            if (!_db.TableExists(_name))
+            if (!_db.CollectionExists(_name))
                 return new { rowsAffected = 0, lastInsertId = 0L };
-            int i = 0;
-            var (whereSql, ps) = BuildWhere(where, ref i);
-            var sql = "DELETE FROM " + DbSurface.QuoteIdent(_db.InternalTableName(_name)) + whereSql;
-            return _db.RunInternal(sql, ps);
+
+            var col = _db.GetCollection(_name);
+            var expr = BuildWhereExpression(where);
+            int deleted = expr != null ? col.DeleteMany(expr) : col.DeleteAll();
+            return new { rowsAffected = deleted, lastInsertId = 0L };
         }
 
         public long Count(object where = null)
         {
-            if (!_db.TableExists(_name)) return 0;
-            int i = 0;
-            var (whereSql, ps) = BuildWhere(where, ref i);
-            var sql = "SELECT COUNT(*) AS c FROM " + DbSurface.QuoteIdent(_db.InternalTableName(_name)) + whereSql;
-            var rows = _db.QueryInternal(sql, ps);
-            if (rows.Length == 0) return 0;
-            var c = rows[0]["c"];
-            return c == null ? 0 : Convert.ToInt64(c);
+            if (!_db.CollectionExists(_name)) return 0;
+            var col = _db.GetCollection(_name);
+            var expr = BuildWhereExpression(where);
+            return expr != null ? col.LongCount(expr) : col.LongCount();
         }
 
         public object[] All() => Find(null);
@@ -904,49 +697,36 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
         public bool Drop() => _db.DropTable(_name);
 
         public string[] Columns()
-            => _db.TableExists(_name) ? _db.TableColumns(_name) : Array.Empty<string>();
-
-        internal (string sql, List<KeyValuePair<string, object>> ps) BuildSelect(
-            string selectList, object where, string orderByCol, string orderDir, int? limit)
         {
-            int i = 0;
-            var (whereSql, ps) = BuildWhere(where, ref i);
-            var sb = new StringBuilder();
-            sb.Append("SELECT ").Append(selectList)
-              .Append(" FROM ").Append(DbSurface.QuoteIdent(_db.InternalTableName(_name)))
-              .Append(whereSql);
-            if (!string.IsNullOrEmpty(orderByCol))
+            if (!_db.CollectionExists(_name)) return Array.Empty<string>();
+            var col = _db.GetCollection(_name);
+            var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var doc in col.FindAll().Take(100))
             {
-                sb.Append(" ORDER BY ").Append(DbSurface.QuoteIdent(orderByCol));
-                if (string.Equals(orderDir, "desc", StringComparison.OrdinalIgnoreCase))
-                    sb.Append(" DESC");
-                else
-                    sb.Append(" ASC");
+                foreach (var k in doc.Keys)
+                    keys.Add(k);
             }
-            if (limit.HasValue)
-                sb.Append(" LIMIT ").Append(limit.Value);
-            return (sb.ToString(), ps);
+            return keys.ToArray();
         }
 
-        internal (string sql, List<KeyValuePair<string, object>> ps) BuildWhere(
-            object where, ref int paramCounter)
+        internal static BsonExpression BuildWhereExpression(object where)
         {
-            var ps = new List<KeyValuePair<string, object>>();
-            if (where == null) return ("", ps);
-
+            if (where == null) return null;
             var whereDict = ToDictOrNull(where);
-            if (whereDict == null || whereDict.Count == 0) return ("", ps);
+            if (whereDict == null || whereDict.Count == 0) return null;
 
             var clauses = new List<string>();
+            var paramDoc = new BsonDocument();
+            int paramCounter = 0;
+
             foreach (var kv in whereDict)
             {
                 var col = kv.Key;
-                if (!System.Text.RegularExpressions.Regex.IsMatch(col, "^[A-Za-z_][A-Za-z0-9_]*$"))
+                if (!Regex.IsMatch(col, "^[A-Za-z_][A-Za-z0-9_]*$"))
                     throw new ArgumentException("Invalid column name in where: '" + col + "'");
 
-                var qcol = DbSurface.QuoteIdent(col);
+                var fieldRef = "$." + col;
 
-                // Operator-object form: { rating: { gt: 7 } }
                 var opMap = ToDictOrNull(kv.Value);
                 if (opMap != null && opMap.Count > 0 && LooksLikeOpMap(opMap))
                 {
@@ -956,38 +736,38 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
                         switch (opKey)
                         {
                             case "eq":
-                                clauses.Add(qcol + "=@w" + paramCounter);
-                                ps.Add(new KeyValuePair<string, object>("@w" + paramCounter, DbSurface.CoerceJsValue(op.Value)));
+                                clauses.Add($"{fieldRef} = @w{paramCounter}");
+                                paramDoc[$"w{paramCounter}"] = DbSurface.ToBsonValue(op.Value);
                                 paramCounter++;
                                 break;
                             case "ne":
-                                clauses.Add(qcol + "<>@w" + paramCounter);
-                                ps.Add(new KeyValuePair<string, object>("@w" + paramCounter, DbSurface.CoerceJsValue(op.Value)));
+                                clauses.Add($"{fieldRef} != @w{paramCounter}");
+                                paramDoc[$"w{paramCounter}"] = DbSurface.ToBsonValue(op.Value);
                                 paramCounter++;
                                 break;
                             case "gt":
-                                clauses.Add(qcol + ">@w" + paramCounter);
-                                ps.Add(new KeyValuePair<string, object>("@w" + paramCounter, DbSurface.CoerceJsValue(op.Value)));
+                                clauses.Add($"{fieldRef} > @w{paramCounter}");
+                                paramDoc[$"w{paramCounter}"] = DbSurface.ToBsonValue(op.Value);
                                 paramCounter++;
                                 break;
                             case "gte":
-                                clauses.Add(qcol + ">=@w" + paramCounter);
-                                ps.Add(new KeyValuePair<string, object>("@w" + paramCounter, DbSurface.CoerceJsValue(op.Value)));
+                                clauses.Add($"{fieldRef} >= @w{paramCounter}");
+                                paramDoc[$"w{paramCounter}"] = DbSurface.ToBsonValue(op.Value);
                                 paramCounter++;
                                 break;
                             case "lt":
-                                clauses.Add(qcol + "<@w" + paramCounter);
-                                ps.Add(new KeyValuePair<string, object>("@w" + paramCounter, DbSurface.CoerceJsValue(op.Value)));
+                                clauses.Add($"{fieldRef} < @w{paramCounter}");
+                                paramDoc[$"w{paramCounter}"] = DbSurface.ToBsonValue(op.Value);
                                 paramCounter++;
                                 break;
                             case "lte":
-                                clauses.Add(qcol + "<=@w" + paramCounter);
-                                ps.Add(new KeyValuePair<string, object>("@w" + paramCounter, DbSurface.CoerceJsValue(op.Value)));
+                                clauses.Add($"{fieldRef} <= @w{paramCounter}");
+                                paramDoc[$"w{paramCounter}"] = DbSurface.ToBsonValue(op.Value);
                                 paramCounter++;
                                 break;
                             case "like":
-                                clauses.Add(qcol + " LIKE @w" + paramCounter);
-                                ps.Add(new KeyValuePair<string, object>("@w" + paramCounter, DbSurface.CoerceJsValue(op.Value)));
+                                clauses.Add($"{fieldRef} LIKE @w{paramCounter}");
+                                paramDoc[$"w{paramCounter}"] = DbSurface.ToBsonValue(op.Value);
                                 paramCounter++;
                                 break;
                             case "in":
@@ -995,17 +775,15 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
                                     var list = op.Value as System.Collections.IList;
                                     if (list == null || list.Count == 0)
                                     {
-                                        clauses.Add("0"); // always-false
+                                        clauses.Add("false");
                                         break;
                                     }
-                                    var phs = new List<string>(list.Count);
+                                    var arr = new BsonArray(list.Count);
                                     foreach (var v in list)
-                                    {
-                                        phs.Add("@w" + paramCounter);
-                                        ps.Add(new KeyValuePair<string, object>("@w" + paramCounter, DbSurface.CoerceJsValue(v)));
-                                        paramCounter++;
-                                    }
-                                    clauses.Add(qcol + " IN (" + string.Join(", ", phs) + ")");
+                                        arr.Add(DbSurface.ToBsonValue(v));
+                                    clauses.Add($"{fieldRef} IN @w{paramCounter}");
+                                    paramDoc[$"w{paramCounter}"] = arr;
+                                    paramCounter++;
                                     break;
                                 }
                             case "between":
@@ -1013,20 +791,20 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
                                     var list = op.Value as System.Collections.IList;
                                     if (list == null || list.Count != 2)
                                         throw new ArgumentException("'between' expects a 2-element array.");
-                                    clauses.Add(qcol + " BETWEEN @w" + paramCounter + " AND @w" + (paramCounter + 1));
-                                    ps.Add(new KeyValuePair<string, object>("@w" + paramCounter, DbSurface.CoerceJsValue(list[0])));
-                                    ps.Add(new KeyValuePair<string, object>("@w" + (paramCounter + 1), DbSurface.CoerceJsValue(list[1])));
+                                    clauses.Add($"{fieldRef} BETWEEN @w{paramCounter} AND @w{paramCounter + 1}");
+                                    paramDoc[$"w{paramCounter}"] = DbSurface.ToBsonValue(list[0]);
+                                    paramDoc[$"w{paramCounter + 1}"] = DbSurface.ToBsonValue(list[1]);
                                     paramCounter += 2;
                                     break;
                                 }
                             case "isnull":
                                 if (op.Value is bool bv && bv)
-                                    clauses.Add(qcol + " IS NULL");
+                                    clauses.Add($"{fieldRef} = null");
                                 else
-                                    clauses.Add(qcol + " IS NOT NULL");
+                                    clauses.Add($"{fieldRef} != null");
                                 break;
                             case "notnull":
-                                clauses.Add(qcol + " IS NOT NULL");
+                                clauses.Add($"{fieldRef} != null");
                                 break;
                             default:
                                 throw new ArgumentException(
@@ -1036,26 +814,24 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
                     continue;
                 }
 
-                // Plain equality form: { rating: 7.5 }
                 if (kv.Value == null)
                 {
-                    clauses.Add(qcol + " IS NULL");
+                    clauses.Add($"{fieldRef} = null");
                 }
                 else
                 {
-                    clauses.Add(qcol + "=@w" + paramCounter);
-                    ps.Add(new KeyValuePair<string, object>("@w" + paramCounter, DbSurface.CoerceJsValue(kv.Value)));
+                    clauses.Add($"{fieldRef} = @w{paramCounter}");
+                    paramDoc[$"w{paramCounter}"] = DbSurface.ToBsonValue(kv.Value);
                     paramCounter++;
                 }
             }
 
-            if (clauses.Count == 0) return ("", ps);
-            return (" WHERE " + string.Join(" AND ", clauses), ps);
+            if (clauses.Count == 0) return null;
+            return BsonExpression.Create(string.Join(" AND ", clauses), paramDoc);
         }
 
         private static bool LooksLikeOpMap(IDictionary<string, object> d)
         {
-            // Heuristic: op-maps have keys that are all known op names.
             foreach (var k in d.Keys)
             {
                 var lk = k.ToLowerInvariant();
@@ -1066,19 +842,6 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
                     return false;
             }
             return true;
-        }
-
-        private void EnsureUniqueIndex(List<string> cols)
-        {
-            var idxName = "jf_uniq_" + _db.InternalTableName(_name) + "_"
-                        + string.Join("_", cols);
-            // Truncate overly-long names (SQLite accepts long but be tidy).
-            if (idxName.Length > 200) idxName = idxName.Substring(0, 200);
-
-            var sql = "CREATE UNIQUE INDEX IF NOT EXISTS " + DbSurface.QuoteIdent(idxName)
-                    + " ON " + DbSurface.QuoteIdent(_db.InternalTableName(_name))
-                    + " (" + string.Join(", ", cols.Select(DbSurface.QuoteIdent)) + ")";
-            _db.ExecInternal(sql, null);
         }
 
         private static List<string> ExtractConflictCols(object options)
@@ -1098,7 +861,7 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
                 result.Add(onVal.ToString());
             }
             foreach (var c in result)
-                if (!System.Text.RegularExpressions.Regex.IsMatch(c, "^[A-Za-z_][A-Za-z0-9_]*$"))
+                if (!Regex.IsMatch(c, "^[A-Za-z_][A-Za-z0-9_]*$"))
                     throw new ArgumentException("Invalid conflict column: '" + c + "'");
             return result;
         }
@@ -1136,7 +899,7 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
         private string _orderCol;
         private string _orderDir = "asc";
         private int? _limit;
-        private string _selectList = "*";
+        private List<string> _selectCols;
 
         internal DbQuery(DbSurface db, string tableName)
         {
@@ -1145,25 +908,26 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
         }
 
         public DbQuery Where(object where) { _where = where; return this; }
+
         public DbQuery OrderBy(string column, string direction = "asc")
         {
-            if (!System.Text.RegularExpressions.Regex.IsMatch(column ?? "", "^[A-Za-z_][A-Za-z0-9_]*$"))
+            if (!Regex.IsMatch(column ?? "", "^[A-Za-z_][A-Za-z0-9_]*$"))
                 throw new ArgumentException("Invalid orderBy column: '" + column + "'");
             _orderCol = column;
             _orderDir = direction;
             return this;
         }
+
         public DbQuery Limit(int n) { _limit = n; return this; }
+
         public DbQuery Select(object columns)
         {
-            // Accept array of column names or "*"
             if (columns is string s)
             {
-                if (s == "*") { _selectList = "*"; return this; }
-                // Single column name
-                if (!System.Text.RegularExpressions.Regex.IsMatch(s, "^[A-Za-z_][A-Za-z0-9_]*$"))
+                if (s == "*") { _selectCols = null; return this; }
+                if (!Regex.IsMatch(s, "^[A-Za-z_][A-Za-z0-9_]*$"))
                     throw new ArgumentException("Invalid select column: '" + s + "'");
-                _selectList = DbSurface.QuoteIdent(s);
+                _selectCols = new List<string> { s };
                 return this;
             }
             if (columns is System.Collections.IList list)
@@ -1172,11 +936,11 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
                 foreach (var c in list)
                 {
                     var cs = c?.ToString();
-                    if (!System.Text.RegularExpressions.Regex.IsMatch(cs ?? "", "^[A-Za-z_][A-Za-z0-9_]*$"))
+                    if (!Regex.IsMatch(cs ?? "", "^[A-Za-z_][A-Za-z0-9_]*$"))
                         throw new ArgumentException("Invalid select column: '" + cs + "'");
-                    parts.Add(DbSurface.QuoteIdent(cs));
+                    parts.Add(cs);
                 }
-                _selectList = string.Join(", ", parts);
+                _selectCols = parts;
                 return this;
             }
             throw new ArgumentException("select() expects a column name string or array of names.");
@@ -1184,10 +948,25 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
 
         public object[] Run()
         {
-            if (!_db.TableExists(_table.Name)) return Array.Empty<object>();
-            var (sql, ps) = _table.BuildSelect(_selectList, _where, _orderCol, _orderDir, _limit);
-            var rows = _db.QueryInternal(sql, ps);
-            return DbSurface.RowsToJsArray(rows);
+            if (!_db.CollectionExists(_table.Name)) return Array.Empty<object>();
+
+            var col = _db.GetCollection(_table.Name);
+            var q = col.Query();
+
+            var expr = DbTable.BuildWhereExpression(_where);
+            if (expr != null)
+                q = q.Where(expr);
+
+            if (!string.IsNullOrEmpty(_orderCol))
+            {
+                var orderExpr = "$." + _orderCol;
+                q = string.Equals(_orderDir, "desc", StringComparison.OrdinalIgnoreCase)
+                    ? q.OrderByDescending(orderExpr)
+                    : q.OrderBy(orderExpr);
+            }
+
+            var docs = _limit.HasValue ? q.Limit(_limit.Value).ToList() : q.ToList();
+            return DbSurface.DocsToJsArray(docs, _selectCols);
         }
 
         public object First()

@@ -45,8 +45,9 @@ namespace Jellyfin.Plugin.JellyFrame.Services
 
             string fType = file.Type?.Trim().ToLowerInvariant() ?? "js";
             if (fType == "server") fType = "serverjs";
+            bool isServer = fType == "serverjs" || fType == "serverts" || fType == "serverpy" || fType == "python";
             string version = !string.IsNullOrWhiteSpace(file.Version) ? file.Version : mod.Version;
-            return GetResourceAsync(mod, fType, file.Url, (fType == "serverjs" ? null : vars), paths, version);
+            return GetResourceAsync(mod, fType, file.Url, (isServer ? null : vars), paths, version);
         }
 
         public static Task<string> GetJsAsync(
@@ -190,7 +191,8 @@ namespace Jellyfin.Plugin.JellyFrame.Services
             var effectiveVersion = !string.IsNullOrWhiteSpace(version) ? version : mod?.Version;
             var cacheDir = GetCacheDir(paths);
 
-            var cacheFile = (type == "serverjs" || vars == null)
+            bool isServer = type == "serverjs" || type == "serverts" || type == "serverpy" || type == "python";
+            var cacheFile = (isServer || vars == null)
                 ? GetCacheFilePath(cacheDir, mod.Id, effectiveVersion, type, url, varsHash: null)
                 : GetCacheFilePath(cacheDir, mod.Id, effectiveVersion, type, url, varsHash: HashVars(vars));
 
@@ -287,7 +289,13 @@ namespace Jellyfin.Plugin.JellyFrame.Services
 
         private static string GetCacheFilePath(string cacheDir, string modId, string version, string type, string url, string varsHash)
         {
-            var ext = type == "css" ? "css" : "js";
+            var ext = type switch
+            {
+                "css" => "css",
+                "ts" or "serverts" => "ts",
+                "serverpy" or "python" => "py",
+                _ => "js"
+            };
             var uHash = HashUrl(url);
             var name = varsHash != null
                 ? $"{SafeId(modId)}__{SafeId(version)}__{type}__{uHash}__{varsHash}.{ext}"

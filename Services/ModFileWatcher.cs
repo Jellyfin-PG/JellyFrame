@@ -33,7 +33,7 @@ namespace Jellyfin.Plugin.JellyFrame.Services
 
             Directory.CreateDirectory(cacheDir);
 
-            _watcherJs = new FileSystemWatcher(cacheDir, "*__serverjs.js")
+            _watcherJs = new FileSystemWatcher(cacheDir, "*.*")
             {
                 NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName,
                 IncludeSubdirectories = false,
@@ -46,16 +46,36 @@ namespace Jellyfin.Plugin.JellyFrame.Services
             {
                 NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName,
                 IncludeSubdirectories = false,
-                EnableRaisingEvents = onCssChanged != null
+                EnableRaisingEvents = false
             };
-            _watcherCss.Created += OnCssFileEvent;
-            _watcherCss.Changed += OnCssFileEvent;
         }
 
         private void OnJsFileEvent(object sender, FileSystemEventArgs e)
         {
-            var modId = ParseModId(e.Name, "serverjs");
-            if (modId == null) return;
+            var ext = Path.GetExtension(e.Name)?.ToLowerInvariant();
+            if (ext == ".css")
+            {
+                if (_onCssChanged == null) return;
+                var cssModId = ParseModId(e.Name, "css");
+                if (cssModId == null) return;
+                Debounce("css:" + cssModId, () => FireCssReload(cssModId));
+                return;
+            }
+
+            if (ext != ".js" && ext != ".ts" && ext != ".py")
+                return;
+
+            var modId = ParseModId(e.Name, "serverjs")
+                     ?? ParseModId(e.Name, "serverts")
+                     ?? ParseModId(e.Name, "serverpy")
+                     ?? ParseModId(e.Name, "python");
+
+            if (modId == null)
+            {
+                // Frontend JS/TS file edited directly on disk — bust bundle cache.
+                Debounce("clientjs:" + e.Name, () => ModInjector.InvalidateCache());
+                return;
+            }
             Debounce("js:" + modId, () => FireJsReload(modId));
         }
 

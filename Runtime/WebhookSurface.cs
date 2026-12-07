@@ -17,6 +17,7 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
 
         private readonly string _modId;
         private Jint.Engine _engine;
+        private object _engineLock = new();
         private readonly ILogger _logger;
 
         private static readonly HttpClient _http = new HttpClient
@@ -26,12 +27,23 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
 
         private bool _disposed;
 
-        public void SetEngine(Jint.Engine engine) => _engine = engine;
+        public void SetEngine(Jint.Engine engine, object engineLock = null)
+        {
+            _engine = engine;
+            if (engineLock != null) _engineLock = engineLock;
+        }
 
         public WebhookSurface(string modId, ILogger logger)
         {
             _modId = modId;
             _logger = logger;
+        }
+
+        public void Register(string name, Action<object, IDictionary<string, string>> handler)
+        {
+            if (string.IsNullOrWhiteSpace(name) || handler == null) return;
+            _handlers[name] = new WebhookHandler(name, handler);
+            _logger.LogInformation("[JellyFrame] Webhook [{Mod}] registered inbound CLR '{Name}'", _modId, name);
         }
 
         public void Register(string name, Jint.Native.JsValue handler)
@@ -130,14 +142,24 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
 
             try
             {
-                handler.Engine.Invoke(
-                    handler.JsHandler,
-                    Jint.Native.JsValue.Undefined,
-                    new[]
-                    {
-                        Jint.Native.JsValue.FromObject(handler.Engine, payload),
-                        Jint.Native.JsValue.FromObject(handler.Engine, headers)
-                    });
+                if (handler.ClrHandler != null)
+                {
+                    handler.ClrHandler(payload, headers);
+                    return true;
+                }
+
+                lock (_engineLock)
+                {
+                    if (_disposed || _engine == null) return false;
+                    handler.Engine.Invoke(
+                        handler.JsHandler,
+                        Jint.Native.JsValue.Undefined,
+                        new[]
+                        {
+                            Jint.Native.JsValue.FromObject(handler.Engine, payload),
+                            Jint.Native.JsValue.FromObject(handler.Engine, headers)
+                        });
+                }
                 return true;
             }
             catch (Exception ex)
@@ -193,12 +215,19 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
             public string Name { get; }
             public Jint.Native.JsValue JsHandler { get; }
             public Jint.Engine Engine { get; }
+            public Action<object, IDictionary<string, string>> ClrHandler { get; }
 
             public WebhookHandler(string name, Jint.Native.JsValue handler, Jint.Engine engine)
             {
                 Name = name;
                 JsHandler = handler;
                 Engine = engine;
+            }
+
+            public WebhookHandler(string name, Action<object, IDictionary<string, string>> handler)
+            {
+                Name = name;
+                ClrHandler = handler;
             }
         }
 
