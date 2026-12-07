@@ -52,6 +52,7 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
             Perms = permissions;
 
             _rawHttp = http;
+            _rawStore = store;
             _rawUserStore = userStore;
             _rawKv = kv;
             _rawScheduler = scheduler;
@@ -102,6 +103,14 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
         public GatedOsSurface Os { get; }
         public GatedDbSurface Db { get; }
         public GatedSharedDbSurface SharedDb { get; }
+
+        public void RecordAutomationHistory(string trigger, string status, string message)
+        {
+            var id = ModId != null && ModId.StartsWith("auto:", StringComparison.OrdinalIgnoreCase)
+                ? ModId.Substring(5)
+                : ModId;
+            AutomationHistory.Record(id, ModId, trigger, status, message);
+        }
 
         public void OnStart(Action handler) => _startHandler = handler;
         public void OnStop(Action handler) => _stopHandler = handler;

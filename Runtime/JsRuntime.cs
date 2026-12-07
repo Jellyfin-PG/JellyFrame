@@ -7,7 +7,7 @@ using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.JellyFrame.Runtime
 {
-    public sealed class JsRuntime : IDisposable
+    public sealed class JsRuntime : IModRuntime
     {
         private Engine _engine;
         private JellyFrameContext _context;
@@ -30,14 +30,15 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
             _engine = BuildEngine();
             RegisterGlobals();
 
-            _context._rawRoutes?.SetEngine(_engine);
-            _context._rawScheduler?.SetEngine(_engine);
-            _context._rawBus?.SetEngine(_engine);
-            _context._rawWebhooks?.SetEngine(_engine);
-            _context._rawRpc?.SetEngine(_engine);
+            _context._rawRoutes?.SetEngine(_engine, _lock);
+            _context._rawScheduler?.SetEngine(_engine, _lock);
+            _context._rawBus?.SetEngine(_engine, _lock);
+            _context._rawWebhooks?.SetEngine(_engine, _lock);
+            _context._rawRpc?.SetEngine(_engine, _lock);
             _context._rawDb?.SetEngine(_engine);
             _context._rawSharedDb?.SetEngine(_engine);
-            _context._rawHttp?.SetEngine(_engine);
+            _context._rawHttp?.SetEngine(_engine, _lock);
+            _context._rawJellyfin?.SetEngineLock(_lock);
         }
 
         private Engine BuildEngine() => new Engine(options =>
@@ -75,7 +76,8 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
                 "  db:        __jfCtx.Db," +
                 "  sharedDb:  __jfCtx.SharedDb," +
                 "  onStart:   function(fn) { __jfCtx.OnStart(fn); }," +
-                "  onStop:    function(fn)  { __jfCtx.OnStop(fn); }" +
+                "  onStop:    function(fn)  { __jfCtx.OnStop(fn); }," +
+                "  _recordHistory: function(t, s, m) { __jfCtx.RecordAutomationHistory(t, s, m); }" +
                 "};"
             );
         }
@@ -190,6 +192,12 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
 
         private void DisposeEngine()
         {
+            _context?._rawRoutes?.SetEngine(null, _lock);
+            _context?._rawScheduler?.SetEngine(null, _lock);
+            _context?._rawBus?.SetEngine(null, _lock);
+            _context?._rawWebhooks?.SetEngine(null, _lock);
+            _context?._rawRpc?.SetEngine(null, _lock);
+            _context?._rawHttp?.SetEngine(null, _lock);
             try { _engine?.Dispose(); } catch { }
             _engine = null;
             _loaded = false;

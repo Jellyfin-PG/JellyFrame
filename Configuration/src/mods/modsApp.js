@@ -29,16 +29,57 @@
         return true;
     }
 
+    function getModFilesByRole(m) {
+        var files = m.files || [];
+        var hasCss = !!(m.cssUrl || '') || files.some(function (f) { return (f.type || '').toLowerCase() === 'css'; });
+        var hasJs = !!(m.jsUrl || '') || files.some(function (f) { return (f.type || '').toLowerCase() === 'js'; });
+        var hasTs = files.some(function (f) { return (f.type || '').toLowerCase() === 'ts'; });
+        var hasSrv = !!(m.serverJs || '') || files.some(function (f) {
+            var ft = (f.type || '').toLowerCase();
+            return ft === 'server' || ft === 'serverjs' || ft === 'serverts' ||
+                   ft === 'servercs' || ft === 'serverdll' ||
+                   ft === 'serverpy' || ft === 'python' ||
+                   ft === 'serverrust' || ft === 'servergo' ||
+                   ft === 'serverwasm' || ft === 'wasm';
+        });
+        return {
+            hasFrontend: hasCss || hasJs || hasTs,
+            hasBackend: hasSrv,
+            hasCss: hasCss,
+            hasJs: hasJs,
+            hasTs: hasTs
+        };
+    }
+
+    function getModLanguages(m) {
+        var langs = [];
+        function add(l) { if (langs.indexOf(l) === -1) langs.push(l); }
+        var files = m.files || [];
+        if (m.cssUrl) add('CSS');
+        if (m.jsUrl) add('JS');
+        if (m.serverJs) add('JS');
+        files.forEach(function (f) {
+            var ft = (f.type || '').toLowerCase();
+            var url = (f.url || '').split('?')[0].toLowerCase();
+            if (ft === 'css') add('CSS');
+            else if (ft === 'ts' || ft === 'serverts' || url.endsWith('.ts')) add('TS');
+            else if (ft === 'js' || ft === 'server' || ft === 'serverjs') add('JS');
+            else if (ft === 'servercs' || ft === 'serverdll' || url.endsWith('.dll')) add('C#');
+            else if (ft === 'serverpy' || ft === 'python' || url.endsWith('.py')) add('Python');
+            else if (ft === 'serverrust') add('Rust');
+            else if (ft === 'servergo') add('Go');
+            else if (ft === 'serverwasm' || ft === 'wasm' || url.endsWith('.wasm')) add('WASM');
+        });
+        if (langs.length === 0) add('JS');
+        return langs;
+    }
+
     function getModType(m) {
-        var hasCss = !!m.cssUrl || (m.files && m.files.some(function (f) { return f.type === 'css'; }));
-        var hasJs = !!m.jsUrl || (m.files && m.files.some(function (f) { return f.type === 'js'; }));
-        var hasServer = !!m.serverJs || (m.files && m.files.some(function (f) { return f.type === 'server' || f.type === 'serverjs'; }));
-        var count = [hasCss, hasJs, hasServer].filter(Boolean).length;
-        if (count > 1) return 'mixed';
-        if (hasCss) return 'css';
-        if (hasJs) return 'js';
-        if (hasServer) return 'server';
-        return ((m.type || 'js') || 'js').toLowerCase();
+        var r = getModFilesByRole(m);
+        if (r.hasFrontend && r.hasBackend) return 'fullstack';
+        if (r.hasBackend) return 'backend';
+        if (r.hasFrontend) return 'frontend';
+        return 'frontend';
     }
 
     var OFFICIAL_MODS_URL = 'https://cdn.jsdelivr.net/gh/Jellyfin-PG/JellyFrame-Resources@main/mods.v2.json';
@@ -131,10 +172,9 @@
 
         var typeLabels = {
             'all': 'All',
-            'js': 'Client JS',
-            'css': 'CSS',
-            'server': 'Server',
-            'mixed': 'Mixed'
+            'frontend': 'Frontend',
+            'backend': 'Backend',
+            'fullstack': 'Full-Stack'
         };
 
         types.forEach(function (type) {
@@ -222,7 +262,7 @@
         var hasSrv = !!(mod.serverJs || "") || (mod.files && mod.files.some(function (f) { return f.type === 'server' || f.type === 'serverjs'; }));
 
         var card = document.createElement('div');
-        card.className = 'card mui-card overflowBackdropCard' + (isOn ? ' enabledCard' : '') + (mod.editorsChoice ? ' editorsChoiceCard' : '');
+        card.className = 'card mui-card overflowBackdropCard' + (isOn ? ' enabledCard' : '');
 
         var imgContainer = document.createElement('div');
         imgContainer.className = 'cardImageContainer coveredImage';
@@ -256,17 +296,24 @@
             imgContainer.appendChild(fallback);
         }
 
-        var badgeParts = [];
-        if (hasCss) badgeParts.push('CSS');
-        if (hasJs) badgeParts.push('JS');
-        if (hasSrv) badgeParts.push('SRV');
-        if (badgeParts.length === 0) badgeParts.push(type.toUpperCase());
-        var frontendCount = (hasCss ? 1 : 0) + (hasJs ? 1 : 0);
-        var badgeClass = hasSrv && frontendCount > 0 ? 'mixed' : hasSrv ? 'srv' : (hasCss && hasJs ? 'both' : hasCss ? 'css' : 'js');
+        var scope = getModType(mod);
+        var scopeLabel = scope === 'fullstack' ? 'Full-Stack' : scope === 'backend' ? 'Backend' : 'Frontend';
+        var langs = getModLanguages(mod);
+
+        var badgeStack = document.createElement('div');
+        badgeStack.className = 'badgeStack';
+
         var badge = document.createElement('div');
-        badge.className = 'typeBadge typeBadge-' + badgeClass;
-        badge.textContent = badgeParts.join('+');
-        imgContainer.appendChild(badge);
+        badge.className = 'typeBadge typeBadge-' + scope;
+        badge.textContent = scopeLabel;
+        badgeStack.appendChild(badge);
+
+        var langBadge = document.createElement('div');
+        langBadge.className = 'langBadge';
+        langBadge.textContent = langs.join(' · ');
+        badgeStack.appendChild(langBadge);
+
+        imgContainer.appendChild(badgeStack);
 
         if (isOn) {
             var chk = document.createElement('div');
@@ -288,13 +335,6 @@
             shotsBadge.style.cssText = 'position:absolute;bottom:8px;right:8px;background:rgba(0,0,0,.75);border:1px solid rgba(255,255,255,.25);color:rgba(255,255,255,.85);border-radius:4px;font-size:10px;font-weight:600;padding:2px 7px;z-index:1;letter-spacing:.04em;pointer-events:none;display:inline-flex;align-items:center;gap:3px;';
             shotsBadge.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M12 12m-3.2 0a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0M9 2L7.17 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2h-3.17L15 2H9zm3 15c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5z"/></svg>' + _shotCount;
             imgContainer.appendChild(shotsBadge);
-        }
-
-        if (mod.editorsChoice) {
-            var ecBadge = document.createElement('div');
-            ecBadge.style.cssText = 'position:absolute;top:8px;right:8px;z-index:3;background:linear-gradient(135deg,#ffa726,#f57c00);border:1px solid rgba(255,255,255,0.4);border-radius:4px;padding:3px 8px;font-size:10px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:#000;box-shadow:0 2px 6px rgba(0,0,0,0.4);pointer-events:none;display:inline-flex;align-items:center;gap:3px;';
-            ecBadge.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>Editor\'s Choice';
-            imgContainer.appendChild(ecBadge);
         }
 
         card.appendChild(imgContainer);
@@ -1155,6 +1195,25 @@
             updateActiveBar();
             render();
         } else {
+            var sensitiveDescriptions = {
+                'os': 'Execute native OS commands on the server',
+                'filesystem': 'Read and write files on the server filesystem',
+                'jellyfin.admin': 'Manage Jellyfin users, sessions, and server settings',
+                'jellyfin.delete': 'Delete Jellyfin library items',
+                'jellyfin.write': 'Modify Jellyfin library items and metadata'
+            };
+            var sensitive = (mod.permissions || []).filter(function (p) {
+                return Object.prototype.hasOwnProperty.call(sensitiveDescriptions, p);
+            });
+            if (sensitive.length > 0) {
+                var permLines = sensitive.map(function (p) {
+                    return '  • ' + p + ': ' + sensitiveDescriptions[p];
+                }).join('\n');
+                if (!confirm('"' + (mod.name || mod.id) + '" requests elevated server permissions:\n\n' + permLines + '\n\nEnable this mod?')) {
+                    return;
+                }
+            }
+
             var missing = (mod.requires || []).filter(function (dep) {
                 return !ids.includes(dep);
             });

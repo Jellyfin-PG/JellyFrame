@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -31,12 +32,43 @@ namespace Jellyfin.Plugin.JellyFrame.Services
         // Pre-computed injection cache
         private static string _cachedPreconnectMarkup;
         private static string _cachedInjectionMarkup;
+        private static string _cachedCssBundle = string.Empty;
+        private static string _cachedCssHash = "empty";
+        private static string _cachedJsBundle = string.Empty;
+        private static string _cachedJsHash = "empty";
         private static volatile bool _cacheValid;
         private static readonly object _buildLock = new object();
 
         public static void InvalidateCache()
         {
             _cacheValid = false;
+        }
+
+        public static (string Content, string Hash) GetCssBundle()
+        {
+            EnsureCacheBuilt();
+            return (_cachedCssBundle ?? string.Empty, _cachedCssHash ?? "empty");
+        }
+
+        public static (string Content, string Hash) GetJsBundle()
+        {
+            EnsureCacheBuilt();
+            return (_cachedJsBundle ?? string.Empty, _cachedJsHash ?? "empty");
+        }
+
+        private static void EnsureCacheBuilt()
+        {
+            if (_cacheValid) return;
+
+            var config = Plugin.Instance?.Configuration;
+            var paths = Plugin.Instance?.AppPaths;
+            if (config == null || paths == null) return;
+
+            lock (_buildLock)
+            {
+                if (!_cacheValid)
+                    RebuildCache(config, paths, config.DebugLogging);
+            }
         }
 
         private static void Log(bool debug, string msg)
@@ -104,6 +136,10 @@ namespace Jellyfin.Plugin.JellyFrame.Services
         {
             _cachedPreconnectMarkup = null;
             _cachedInjectionMarkup = null;
+            _cachedCssBundle = string.Empty;
+            _cachedCssHash = "empty";
+            _cachedJsBundle = string.Empty;
+            _cachedJsHash = "empty";
 
             if (config.EnabledMods == null || config.EnabledMods.Count == 0)
             {
@@ -125,6 +161,7 @@ namespace Jellyfin.Plugin.JellyFrame.Services
             var cssBlocks = new List<string>();
             var jsBlocks = new List<string>();
             var preconnects = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool hasFrontendWasm = false;
 
             foreach (string modId in config.EnabledMods)
             {
@@ -167,15 +204,25 @@ namespace Jellyfin.Plugin.JellyFrame.Services
                 var jsFiles = mod.GetMatchingFiles("js", Plugin.ServerVersion);
                 foreach (var jsFile in jsFiles)
                 {
-                    Log(dbg, "  -> JS: " + jsFile.Url);
+                    Log(dbg, "  -> JS/TS: " + jsFile.Url);
                     string js = ModResourceCache.GetFileAsync(mod, jsFile, vars, paths)
                         .GetAwaiter().GetResult();
 
                     if (!string.IsNullOrWhiteSpace(js))
+                    {
+                        if (IsTypeScriptEntry(jsFile))
+                        {
+                            Log(dbg, "  -> Transpiling TypeScript client mod: " + jsFile.Url);
+                            js = TypeScriptTranspiler.Transpile(js);
+                        }
                         jsBlocks.Add(js);
+                    }
                     else
-                        Log(dbg, "  -> JS fetch failed or empty");
+                        Log(dbg, "  -> JS/TS fetch failed or empty");
                 }
+
+                if (mod.GetMatchingFiles("wasm", Plugin.ServerVersion).Count > 0)
+                    hasFrontendWasm = true;
             }
 
             if (preconnects.Count > 0)
@@ -194,33 +241,47 @@ namespace Jellyfin.Plugin.JellyFrame.Services
 
             Log(dbg, "Totals — cssBlocks: " + cssBlocks.Count + ", jsBlocks: " + jsBlocks.Count);
 
-            if (cssBlocks.Count > 0 || jsBlocks.Count > 0)
+            if (cssBlocks.Count > 0 || jsBlocks.Count > 0 || hasFrontendWasm)
             {
                 var injection = new StringBuilder();
                 injection.Append("\n").Append(StartMarker).Append("\n");
 
                 if (cssBlocks.Count > 0)
                 {
-                    injection.AppendLine("<style data-jellyframe-mods=\"1\">");
+                    var cssSb = new StringBuilder();
                     foreach (var css in cssBlocks)
-                    {
-                        injection.AppendLine(css);
-                    }
-                    injection.AppendLine("</style>");
+                        cssSb.AppendLine(css);
+
+                    _cachedCssBundle = cssSb.ToString();
+                    _cachedCssHash = ComputeShortHash(_cachedCssBundle);
+                    injection.Append("<link rel=\"stylesheet\" data-jellyframe-mods=\"1\" href=\"../JellyFrame/assets/mods.css?v=")
+                             .Append(_cachedCssHash)
+                             .Append("\">\n");
                 }
 
-                if (jsBlocks.Count > 0)
+                if (jsBlocks.Count > 0 || hasFrontendWasm)
                 {
-                    injection.AppendLine("<script data-jellyframe-mods=\"1\">");
-                    injection.AppendLine("(function() {");
-                    injection.AppendLine("    if (window.__jellyFrameModsLoaded) return;");
-                    injection.AppendLine("    window.__jellyFrameModsLoaded = true;");
-                    foreach (var js in jsBlocks)
+                    var jsSb = new StringBuilder();
+                    jsSb.AppendLine("(function() {");
+                    jsSb.AppendLine("    if (window.__jellyFrameModsLoaded) return;");
+                    jsSb.AppendLine("    window.__jellyFrameModsLoaded = true;");
+                    if (hasFrontendWasm)
                     {
-                        injection.AppendLine(js);
+                        jsSb.AppendLine("    window.JellyFrame = window.JellyFrame || {};");
+                        jsSb.AppendLine("    window.JellyFrame.loadWasm = function(modId, fileName, imports) {");
+                        jsSb.AppendLine("        var url = '../JellyFrame/mods/' + encodeURIComponent(modId) + '/wasm/' + encodeURIComponent(fileName);");
+                        jsSb.AppendLine("        return WebAssembly.instantiateStreaming(fetch(url), imports || {});");
+                        jsSb.AppendLine("    };");
                     }
-                    injection.AppendLine("})();");
-                    injection.AppendLine("</script>");
+                    foreach (var js in jsBlocks)
+                        jsSb.AppendLine(js);
+                    jsSb.AppendLine("})();");
+
+                    _cachedJsBundle = jsSb.ToString();
+                    _cachedJsHash = ComputeShortHash(_cachedJsBundle);
+                    injection.Append("<script data-jellyframe-mods=\"1\" src=\"../JellyFrame/assets/mods.js?v=")
+                             .Append(_cachedJsHash)
+                             .Append("\"></script>\n");
                 }
 
                 injection.Append(EndMarker).Append("\n");
@@ -228,6 +289,27 @@ namespace Jellyfin.Plugin.JellyFrame.Services
             }
 
             _cacheValid = true;
+        }
+
+        private static string ComputeShortHash(string content)
+        {
+            if (string.IsNullOrEmpty(content)) return "empty";
+            var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(content));
+            return Convert.ToHexString(bytes, 0, 6).ToLowerInvariant();
+        }
+
+        internal static bool IsTypeScriptEntry(ModFileEntry file)
+        {
+            if (file == null) return false;
+            var fType = file.Type?.Trim();
+            if (string.Equals(fType, "ts", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(fType, "serverts", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            var url = file.Url ?? string.Empty;
+            var qIdx = url.IndexOf('?');
+            if (qIdx >= 0) url = url.Substring(0, qIdx);
+            return url.EndsWith(".ts", StringComparison.OrdinalIgnoreCase);
         }
 
         private static Dictionary<string, string> BuildVarMap(
@@ -337,7 +419,6 @@ namespace Jellyfin.Plugin.JellyFrame.Services
         public List<string> Preconnect { get; set; } = new List<string>();
 
         public List<ModVar> Vars { get; set; } = new List<ModVar>();
-        public bool EditorsChoice { get; set; } = false;
         public List<System.Text.Json.JsonElement> Changelog { get; set; } = new List<System.Text.Json.JsonElement>();
 
         /// <summary>
@@ -356,7 +437,12 @@ namespace Jellyfin.Plugin.JellyFrame.Services
         {
             var results = new List<ModFileEntry>();
             string normalizedTarget = targetType?.Trim().ToLowerInvariant() ?? string.Empty;
-            bool isServerTarget = normalizedTarget == "server" || normalizedTarget == "serverjs";
+            bool isServerTarget = normalizedTarget == "server" || normalizedTarget == "serverjs" || normalizedTarget == "serverts"
+                || normalizedTarget == "servercs" || normalizedTarget == "serverdll"
+                || normalizedTarget == "serverpy" || normalizedTarget == "python"
+                || normalizedTarget == "serverrust" || normalizedTarget == "servergo"
+                || normalizedTarget == "serverwasm" || normalizedTarget == "wasm";
+            bool isJsTarget = normalizedTarget == "js" || normalizedTarget == "ts";
 
             if (Files != null && Files.Count > 0)
             {
@@ -367,8 +453,14 @@ namespace Jellyfin.Plugin.JellyFrame.Services
 
                     string fType = file.Type?.Trim().ToLowerInvariant() ?? string.Empty;
                     bool typeMatches = isServerTarget
-                        ? (fType == "server" || fType == "serverjs")
-                        : (fType == normalizedTarget);
+                        ? (fType == "server" || fType == "serverjs" || fType == "serverts"
+                           || fType == "servercs" || fType == "serverdll"
+                           || fType == "serverpy" || fType == "python"
+                           || fType == "serverrust" || fType == "servergo"
+                           || fType == "serverwasm" || fType == "wasm")
+                        : isJsTarget
+                            ? (fType == "js" || fType == "ts")
+                            : (fType == normalizedTarget);
 
                     if (typeMatches)
                     {
@@ -428,12 +520,18 @@ namespace Jellyfin.Plugin.JellyFrame.Services
         private static bool HasAnyFileOfType(List<ModFileEntry> files, string normalizedTarget, bool isServerTarget)
         {
             if (files == null) return false;
+            bool isJsTarget = normalizedTarget == "js" || normalizedTarget == "ts";
             foreach (var f in files)
             {
                 if (f == null) continue;
                 string fType = f.Type?.Trim().ToLowerInvariant() ?? string.Empty;
-                if (isServerTarget && (fType == "server" || fType == "serverjs")) return true;
-                if (!isServerTarget && fType == normalizedTarget) return true;
+                if (isServerTarget && (fType == "server" || fType == "serverjs" || fType == "serverts"
+                    || fType == "servercs" || fType == "serverdll"
+                    || fType == "serverpy" || fType == "python"
+                    || fType == "serverrust" || fType == "servergo"
+                    || fType == "serverwasm" || fType == "wasm")) return true;
+                if (isJsTarget && (fType == "js" || fType == "ts")) return true;
+                if (!isServerTarget && !isJsTarget && fType == normalizedTarget) return true;
             }
             return false;
         }

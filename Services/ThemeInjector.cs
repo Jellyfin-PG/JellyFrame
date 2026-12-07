@@ -148,7 +148,7 @@ namespace Jellyfin.Plugin.JellyFrame.Services
             WarmCache(theme, vars, paths, dbg);
 
             var hash = HashVars(vars);
-            var linkHref = "/JellyFrame/themes/" + Uri.EscapeDataString(theme.Id)
+            var linkHref = "../JellyFrame/themes/" + Uri.EscapeDataString(theme.Id)
                          + "/compiled.css?v=" + hash;
 
             if (theme.Preconnect != null && theme.Preconnect.Count > 0)
@@ -299,7 +299,6 @@ namespace Jellyfin.Plugin.JellyFrame.Services
         public List<string> Preconnect { get; set; } = new List<string>();
         public List<ThemeVar> Vars { get; set; } = new List<ThemeVar>();
         public List<ThemeAddon> Addons { get; set; } = new List<ThemeAddon>();
-        public bool EditorsChoice { get; set; } = false;
         public List<System.Text.Json.JsonElement> Changelog { get; set; } = new List<System.Text.Json.JsonElement>();
 
         public List<ThemeFileEntry> GetMatchingCssFiles(Version serverVersion)

@@ -13,6 +13,7 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
         private readonly string _modId;
         private readonly ILogger _logger;
         private Engine _engine;
+        private object _engineLock = new();
 
         private readonly ConcurrentDictionary<string, Timer> _tasks = new();
         private int _idCounter;
@@ -24,7 +25,32 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
             _logger = logger;
         }
 
-        public void SetEngine(Engine engine) => _engine = engine;
+        public void SetEngine(Engine engine, object engineLock = null)
+        {
+            _engine = engine;
+            if (engineLock != null) _engineLock = engineLock;
+        }
+
+        public string Interval(double intervalMs, Action handler)
+        {
+            if (_disposed || handler == null) return null;
+            var id = NextId();
+            var delay = TimeSpan.FromMilliseconds(Math.Max(intervalMs, 100));
+            var timer = new Timer(_ => InvokeClr(id, handler), null, delay, delay);
+            _tasks[id] = timer;
+            return id;
+        }
+
+        public string Cron(string expression, Action handler)
+        {
+            if (_disposed || handler == null) return null;
+            if (!CronExpression.TryParse(expression, out var cron))
+                return null;
+
+            var id = NextId();
+            ScheduleNextCronClr(id, cron, handler);
+            return id;
+        }
 
         public string Interval(double intervalMs, JsValue handler)
         {
@@ -95,14 +121,44 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
             _tasks[id] = timer;
         }
 
+        private void ScheduleNextCronClr(string id, CronExpression cron, Action handler)
+        {
+            var next = cron.Next(DateTime.UtcNow);
+            if (next == null) return;
+
+            var delay = next.Value - DateTime.UtcNow;
+            if (delay < TimeSpan.Zero) delay = TimeSpan.Zero;
+
+            var timer = new Timer(_ =>
+            {
+                InvokeClr(id, handler);
+                if (_tasks.ContainsKey(id))
+                    ScheduleNextCronClr(id, cron, handler);
+            }, null, delay, Timeout.InfiniteTimeSpan);
+
+            if (_tasks.TryRemove(id, out var old)) old.Dispose();
+            _tasks[id] = timer;
+        }
+
+        private void InvokeClr(string id, Action handler)
+        {
+            if (_disposed || !_tasks.ContainsKey(id)) return;
+            try { handler(); }
+            catch (Exception ex) { _logger.LogError(ex, "[JellyFrame] Scheduler [{Mod}] task '{Id}' threw", _modId, id); }
+        }
+
         private void Invoke(string id, JsValue handler)
         {
-            if (_disposed || _engine == null) return;
+            if (_disposed) return;
             if (!_tasks.ContainsKey(id)) return;
 
             try
             {
-                _engine.Invoke(handler, JsValue.Undefined, Array.Empty<JsValue>());
+                lock (_engineLock)
+                {
+                    if (_disposed || _engine == null) return;
+                    _engine.Invoke(handler, JsValue.Undefined, Array.Empty<JsValue>());
+                }
             }
             catch (Exception ex)
             {

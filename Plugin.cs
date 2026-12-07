@@ -378,11 +378,14 @@ namespace Jellyfin.Plugin.JellyFrame
         {
             try { await LoadServerModsFromConfig(forceReload: true); }
             catch (Exception ex) { _logger.LogError(ex, "[JellyFrame] Config reload failed"); }
+            try { await ReloadAutomationsAsync(Configuration); }
+            catch (Exception ex) { _logger.LogError(ex, "[JellyFrame] Automations reload failed"); }
         }
 
         private async Task LoadServerModsFromConfig(bool forceReload)
         {
             var config = Configuration;
+            await ReloadAutomationsAsync(config);
             if (string.IsNullOrWhiteSpace(config.CachedMods)) return;
 
             List<ModEntry> mods;
@@ -412,6 +415,26 @@ namespace Jellyfin.Plugin.JellyFrame
                 config.EnabledMods ?? new List<string>(),
                 modVars,
                 forceReload);
+        }
+
+        private async Task ReloadAutomationsAsync(PluginConfiguration config)
+        {
+            if (config == null) return;
+            List<AutomationEntry> automations;
+            try
+            {
+                automations = string.IsNullOrWhiteSpace(config.AutomationsJson)
+                    ? new List<AutomationEntry>()
+                    : JsonSerializer.Deserialize<List<AutomationEntry>>(config.AutomationsJson, _jsonOpts)
+                      ?? new List<AutomationEntry>();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "[JellyFrame] Failed to parse AutomationsJson");
+                automations = new List<AutomationEntry>();
+            }
+
+            await ModLoader.LoadAutomationsAsync(automations);
         }
 
         private void MigrateConfig()
@@ -469,6 +492,13 @@ namespace Jellyfin.Plugin.JellyFrame
                 DisplayName          = "Themes",
                 EnableInMainMenu     = true,
                 EmbeddedResourcePath = $"{GetType().Namespace}.Configuration.themesPage.html"
+            },
+            new PluginPageInfo
+            {
+                Name                 = "JellyFrameAutomations",
+                DisplayName          = "Automations",
+                EnableInMainMenu     = true,
+                EmbeddedResourcePath = $"{GetType().Namespace}.Configuration.automationsPage.html"
             }
         };
 

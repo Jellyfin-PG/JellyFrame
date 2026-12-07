@@ -85,10 +85,11 @@ Restart your Jellyfin server. Both plugins must be active at the same time — F
 
 ### Step 5 — Confirm installation
 
-After restarting, open your Jellyfin dashboard. You should see two new entries in the left-hand menu:
+After restarting, open your Jellyfin dashboard. You should see the JellyFrame entries in the left-hand menu:
 
-- **Mods**
-- **Themes**
+- **Mods** — install frontend (`css`, `js`, `ts`, `wasm`) and backend (`serverjs`, `serverts`, `servercs`, `serverpy`, `serverrust`, `servergo`, `serverwasm`) mods
+- **Themes** — install and customize themes
+- **Automations** — build visual Trigger → Condition → Action rules or write JavaScript, TypeScript, or Python automations with run history and **Scheduled Tasks** integration
 
 ---
 

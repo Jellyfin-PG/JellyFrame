@@ -16,6 +16,7 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
         private readonly string _modId;
         private readonly ILogger _logger;
         private Engine _engine;
+        private object _engineLock = new();
         private bool _disposed;
 
         public RpcSurface(string modId, ILogger logger)
@@ -24,7 +25,11 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
             _logger = logger;
         }
 
-        public void SetEngine(Engine engine) => _engine = engine;
+        public void SetEngine(Engine engine, object engineLock = null)
+        {
+            _engine = engine;
+            if (engineLock != null) _engineLock = engineLock;
+        }
 
         public void Handle(string method, JsValue handler)
         {
@@ -33,7 +38,7 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
             var modHandlers = _registry.GetOrAdd(_modId,
                 _ => new ConcurrentDictionary<string, RpcHandler>(StringComparer.OrdinalIgnoreCase));
 
-            modHandlers[method] = new RpcHandler(_modId, method, handler, _engine);
+            modHandlers[method] = new RpcHandler(_modId, method, handler, _engine, _engineLock);
             _logger.LogDebug("[JellyFrame] RPC [{Mod}] registered handler '{Method}'", _modId, method);
         }
 
@@ -64,13 +69,16 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
             {
                 try
                 {
-                    var jsPayload = JsValue.FromObject(handler.Engine, payload);
-                    var jsResult = handler.Engine.Invoke(
-                        handler.JsHandler, JsValue.Undefined, new[] { jsPayload });
-                    var resultStr = jsResult?.ToString();
-                    result = (resultStr == null || resultStr == "null" || resultStr == "undefined")
-                        ? null
-                        : jsResult.ToObject();
+                    lock (handler.EngineLock)
+                    {
+                        var jsPayload = JsValue.FromObject(handler.Engine, payload);
+                        var jsResult = handler.Engine.Invoke(
+                            handler.JsHandler, JsValue.Undefined, new[] { jsPayload });
+                        var resultStr = jsResult?.ToString();
+                        result = (resultStr == null || resultStr == "null" || resultStr == "undefined")
+                            ? null
+                            : jsResult.ToObject();
+                    }
                 }
                 catch (Exception ex) { error = ex; }
                 finally { done.Set(); }
@@ -116,13 +124,15 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
             public string Method { get; }
             public JsValue JsHandler { get; }
             public Engine Engine { get; }
+            public object EngineLock { get; }
 
-            public RpcHandler(string modId, string method, JsValue handler, Engine engine)
+            public RpcHandler(string modId, string method, JsValue handler, Engine engine, object engineLock)
             {
                 ModId = modId;
                 Method = method;
                 JsHandler = handler;
                 Engine = engine;
+                EngineLock = engineLock;
             }
         }
 

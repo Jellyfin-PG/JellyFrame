@@ -254,7 +254,7 @@
         var isActive = effectiveId === theme.id;
         var hasVars = (theme.vars || []).length > 0 || (theme.addons || []).length > 0;
         var card = document.createElement('div');
-        card.className = 'card mui-card' + (isActive ? ' activeRing' : '') + (theme.editorsChoice ? ' editorsChoiceCard' : '');
+        card.className = 'card mui-card' + (isActive ? ' activeRing' : '');
 
         var imgContainer = document.createElement('div');
         imgContainer.className = 'cardImageContainer coveredImage';
@@ -316,13 +316,6 @@
             shotsBadge.style.cssText = 'position:absolute;bottom:8px;right:8px;background:rgba(18,18,18,0.85);border:1px solid rgba(255,255,255,0.2);color:rgba(255,255,255,0.87);border-radius:4px;font-size:10px;font-weight:600;padding:2px 6px;z-index:1;letter-spacing:0.04em;pointer-events:none;backdrop-filter:blur(4px);display:inline-flex;align-items:center;gap:3px;';
             shotsBadge.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M12 12m-3.2 0a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0M9 2L7.17 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2h-3.17L15 2H9zm3 15c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5z"/></svg>' + _shotCount;
             imgContainer.appendChild(shotsBadge);
-        }
-
-        if (theme.editorsChoice) {
-            var ecBadge = document.createElement('div');
-            ecBadge.style.cssText = 'position:absolute;top:8px;right:8px;z-index:3;background:linear-gradient(135deg,#ffa726,#f57c00);border:1px solid rgba(255,255,255,0.4);border-radius:4px;padding:2px 8px;font-size:10px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:#000;backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);box-shadow:0 2px 6px rgba(245,124,0,0.5);pointer-events:none;display:inline-flex;align-items:center;gap:3px;';
-            ecBadge.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><path d="M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>Editor\'s Choice';
-            imgContainer.appendChild(ecBadge);
         }
 
         card.appendChild(imgContainer);

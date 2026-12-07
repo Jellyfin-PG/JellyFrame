@@ -390,14 +390,6 @@
                 box-shadow: 0 0 0 1px var(--mui-palette-primary-main), var(--mui-shadow-elevation-2) !important;
             }
 
-            .jfModsPage .card.editorsChoiceCard {
-                border-color: rgba(255, 167, 38, 0.6) !important;
-            }
-
-            .jfModsPage .card.editorsChoiceCard.enabledCard {
-                border-color: var(--mui-palette-primary-main) !important;
-            }
-
             .jfModsPage #mm-tabSettings .card,
             .jfModsPage #mm-tabSettings .mui-card,
             #mm-tabSettings .card,
@@ -475,25 +467,50 @@
             }
 
             /* MUI Badges & Chips on Cards */
-            .jfModsPage .typeBadge {
+            .jfModsPage .badgeStack {
                 position: absolute;
                 top: 10px;
                 left: 10px;
+                display: flex;
+                align-items: center;
+                gap: 5px;
+                flex-wrap: wrap;
+                max-width: calc(100% - 64px);
+                z-index: 2;
+                pointer-events: none;
+            }
+
+            .jfModsPage .typeBadge {
                 padding: 3px 8px;
                 border-radius: var(--mui-shape-radius-sm);
                 font-size: 10px;
                 font-weight: 700;
                 letter-spacing: 0.05em;
                 text-transform: uppercase;
-                z-index: 2;
                 pointer-events: none;
                 backdrop-filter: blur(8px);
                 -webkit-backdrop-filter: blur(8px);
                 box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
             }
 
-            .jfModsPage .typeBadge-js {
-                background: rgba(255, 167, 38, 0.9);
+            .jfModsPage .langBadge {
+                padding: 3px 7px;
+                border-radius: var(--mui-shape-radius-sm);
+                font-size: 10px;
+                font-weight: 700;
+                letter-spacing: 0.04em;
+                background: rgba(18, 22, 28, 0.86);
+                color: #e2e8f0;
+                border: 1px solid rgba(255, 255, 255, 0.22);
+                pointer-events: none;
+                backdrop-filter: blur(8px);
+                -webkit-backdrop-filter: blur(8px);
+                box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+            }
+
+            .jfModsPage .typeBadge-js,
+            .jfModsPage .typeBadge-frontend {
+                background: rgba(41, 182, 246, 0.92);
                 color: #000;
                 font-weight: 800;
             }
@@ -509,14 +526,16 @@
                 color: #fff;
             }
 
-            .jfModsPage .typeBadge-srv {
-                background: rgba(102, 187, 106, 0.9);
+            .jfModsPage .typeBadge-srv,
+            .jfModsPage .typeBadge-backend {
+                background: rgba(102, 187, 106, 0.92);
                 color: #000;
                 font-weight: 800;
             }
 
-            .jfModsPage .typeBadge-mixed {
-                background: rgba(255, 112, 67, 0.9);
+            .jfModsPage .typeBadge-mixed,
+            .jfModsPage .typeBadge-fullstack {
+                background: rgba(255, 112, 67, 0.92);
                 color: #fff;
             }
 
@@ -619,8 +638,13 @@
                     <div id="mm-sourceStatus"
                         style="display:none;margin:6px 0 16px;font-size:0.8125rem;padding:6px 12px;border-radius:6px;">
                     </div>
-                    <div style="margin-bottom:1.75rem">
+                    <div style="margin-bottom:1.75rem;display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap">
                         <button type="button" id="mm-btnLoad" class="mui-btn-contained">Load Mods</button>
+                        <div style="display:flex;align-items:center;gap:1rem;flex-wrap:wrap">
+                            <span id="mm-pendingLabel" style="font-size:0.875rem;opacity:0.7">No pending changes</span>
+                            <button type="button" id="mm-btnSave" class="mui-btn-contained" disabled>Save &amp;
+                                Apply</button>
+                        </div>
                     </div>
 
                     <div style="display:flex;gap:16px;align-items:flex-end;margin-bottom:12px;flex-wrap:wrap;">
@@ -653,13 +677,8 @@
                         <div class="stateMsg">Enter a repository URL above and click <strong>Load Mods</strong>.</div>
                     </div>
 
-                    <div style="margin-top:2rem;display:flex;align-items:center;gap:1.25rem;flex-wrap:wrap">
-                        <span id="mm-pendingLabel" style="font-size:0.875rem;opacity:0.7">No pending changes</span>
-                        <button type="button" id="mm-btnSave" class="mui-btn-contained" disabled>Save &amp;
-                            Apply</button>
-                    </div>
-                    <p style="font-size:0.8125rem;opacity:0.5;margin-top:0.75rem">
-                        After saving, hard-refresh with <strong>Ctrl+Shift+R</strong> to see changes.
+                    <p style="font-size:0.8125rem;opacity:0.5;margin-top:1.25rem">
+                        After saving, refresh the page to see changes.
                     </p>
                 </div>
 

@@ -19,6 +19,7 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
         private readonly string  _modId;
         private readonly ILogger _logger;
         private Engine           _engine;
+        private object           _engineLock = new();
 
         private readonly List<string> _ownedIds = new();
         private bool _disposed;
@@ -29,7 +30,11 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
             _logger = logger;
         }
 
-        public void SetEngine(Engine engine) => _engine = engine;
+        public void SetEngine(Engine engine, object engineLock = null)
+        {
+            _engine = engine;
+            if (engineLock != null) _engineLock = engineLock;
+        }
 
         public int Emit(string eventName, object data = null)
         {
@@ -49,13 +54,16 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
                 if (sub.Engine == null) continue;
                 try
                 {
-                    sub.Engine.Invoke(sub.Handler,
-                        JsValue.Undefined,
-                        new[]
-                        {
-                            JsValue.FromObject(sub.Engine, data),
-                            JsValue.FromObject(sub.Engine, _modId)
-                        });
+                    lock (sub.EngineLock)
+                    {
+                        sub.Engine.Invoke(sub.Handler,
+                            JsValue.Undefined,
+                            new[]
+                            {
+                                JsValue.FromObject(sub.Engine, data),
+                                JsValue.FromObject(sub.Engine, _modId)
+                            });
+                    }
                     invoked++;
                 }
                 catch (Exception ex)
@@ -76,7 +84,7 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
             if (string.IsNullOrWhiteSpace(eventName) || _engine == null) return null;
 
             var id = "bus-" + System.Threading.Interlocked.Increment(ref _subIdCounter);
-            var sub = new BusSubscription(id, _modId, _engine, handler);
+            var sub = new BusSubscription(id, _modId, _engine, _engineLock, handler);
 
             lock (_subLock)
             {
@@ -127,17 +135,19 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
 
         private class BusSubscription
         {
-            public string  Id      { get; }
-            public string  ModId   { get; }
-            public Engine  Engine  { get; }
-            public JsValue Handler { get; }
+            public string  Id         { get; }
+            public string  ModId      { get; }
+            public Engine  Engine     { get; }
+            public object  EngineLock { get; }
+            public JsValue Handler    { get; }
 
-            public BusSubscription(string id, string modId, Engine engine, JsValue handler)
+            public BusSubscription(string id, string modId, Engine engine, object engineLock, JsValue handler)
             {
-                Id      = id;
-                ModId   = modId;
-                Engine  = engine;
-                Handler = handler;
+                Id         = id;
+                ModId      = modId;
+                Engine     = engine;
+                EngineLock = engineLock;
+                Handler    = handler;
             }
         }
     }

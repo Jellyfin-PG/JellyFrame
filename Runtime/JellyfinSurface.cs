@@ -2004,6 +2004,13 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
             }
         }
 
+        private object _engineLock = new();
+
+        public void SetEngineLock(object engineLock)
+        {
+            if (engineLock != null) _engineLock = engineLock;
+        }
+
         public async Task FireEvent(string eventName, object data)
         {
             List<(string, Func<object, Task>)> handlers;
@@ -2016,7 +2023,11 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
             {
                 try
                 {
-                    var task = handler(data);
+                    Task task;
+                    lock (_engineLock)
+                    {
+                        task = handler(data);
+                    }
                     if (task != null) await task;
                 }
                 catch (Exception ex)

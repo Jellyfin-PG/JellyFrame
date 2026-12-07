@@ -27,3 +27,6 @@ jobs:
 
       - name: Build plugin
         run: dotnet build --configuration Release --no-restore
+
+      - name: Run tests
+        run: dotnet test --configuration Release --no-build

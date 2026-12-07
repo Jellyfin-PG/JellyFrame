@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8">
+    <title>JellyFrame — Automations</title>
+</head>
+
+<body>
+    <div id="JellyFrameAutomationsPage" data-role="page" class="page type-interior pluginConfigurationPage jfAutomationsPage"
+        data-require="emby-input,emby-button,emby-select">
+        <style>
+            .jfAutomationsPage .content-primary { max-width: 1180px; }
+            .jfAutomationsPage .mui-btn-contained {
+                background: #90caf9; color: rgba(0,0,0,0.87); border: none; border-radius: 6px;
+                padding: 8px 18px; font-weight: 700; font-size: 0.8125rem; cursor: pointer;
+                text-transform: uppercase; letter-spacing: 0.03em;
+            }
+            .jfAutomationsPage .mui-btn-contained:disabled { opacity: 0.4; cursor: default; }
+            .jfAutomationsPage .mui-btn-outlined {
+                background: transparent; color: rgba(255,255,255,0.87); border: 1px solid rgba(255,255,255,0.23);
+                border-radius: 6px; padding: 6px 14px; font-weight: 600; font-size: 0.8rem; cursor: pointer;
+            }
+            .jfAutomationsPage .mui-btn-outlined-danger { color: #f44336; border-color: rgba(244,67,54,0.5); }
+            .jfAutomationsPage .jfa-card {
+                display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+                padding: 16px 20px; margin-bottom: 12px; border-radius: 12px;
+                background: #1e1e1e; border: 1px solid rgba(255,255,255,0.12);
+            }
+            .jfAutomationsPage .jfa-card-on { border-color: rgba(144,202,249,0.4); }
+            .jfAutomationsPage .jfa-badge {
+                padding: 2px 8px; border-radius: 5px; font-size: 0.7rem; font-weight: 700;
+                text-transform: uppercase; background: rgba(255,255,255,0.1);
+            }
+            .jfAutomationsPage .jfa-badge-visual { background: rgba(41,182,246,0.22); color: #29b6f6; }
+            .jfAutomationsPage .jfa-badge-script { background: rgba(171,71,188,0.25); color: #ce93d8; }
+            .jfAutomationsPage .jfa-badge-lang { background: rgba(255,255,255,0.12); color: #e2e8f0; }
+            .jfAutomationsPage .jfa-badge-on { background: rgba(102,187,106,0.22); color: #66bb6a; }
+            .jfAutomationsPage .jfa-empty {
+                padding: 36px; text-align: center; border-radius: 12px;
+                background: rgba(255,255,255,0.03); border: 1px dashed rgba(255,255,255,0.15); opacity: 0.8;
+            }
+            .jfAutomationsPage .jfa-row-box {
+                display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+                padding: 10px; margin-bottom: 8px; border-radius: 8px;
+                background: rgba(255,255,255,0.025); border: 1px solid rgba(255,255,255,0.08);
+            }
+            .jfAutomationsPage .jfa-day-pills { display: flex; gap: 6px; flex-wrap: wrap; }
+            .jfAutomationsPage .jfa-day-pill {
+                display: inline-flex; align-items: center; gap: 4px; padding: 4px 9px;
+                border-radius: 6px; font-size: 0.75rem; font-weight: 600; cursor: pointer;
+                background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.16);
+            }
+            .jfAutomationsPage .mui-tabs {
+                display: flex; border-bottom: 1px solid rgba(255,255,255,0.12); margin-bottom: 20px; gap: 4px;
+            }
+            .jfAutomationsPage .mui-tab {
+                background: none; border: none; border-bottom: 2px solid transparent; color: rgba(255,255,255,0.65);
+                padding: 10px 18px; font-size: 0.875rem; font-weight: 600; cursor: pointer;
+                display: inline-flex; align-items: center; gap: 8px;
+            }
+            .jfAutomationsPage .mui-tab:hover { color: rgba(255,255,255,0.9); }
+            .jfAutomationsPage .mui-tab-active { color: #90caf9; border-bottom-color: #90caf9; }
+            .jfAutomationsPage .jfa-hist-row {
+                display: grid; grid-template-columns: 165px 150px 90px 75px 1fr; gap: 10px; align-items: center;
+                padding: 10px 14px; border-bottom: 1px solid rgba(255,255,255,0.07); font-size: 0.82rem;
+            }
+            .jfAutomationsPage .jfa-modal-backdrop {
+                position: fixed; inset: 0; background: rgba(0,0,0,0.72); z-index: 9999;
+                display: none; align-items: center; justify-content: center; padding: 20px;
+            }
+            .jfAutomationsPage .jfa-modal-box {
+                width: 100%; max-width: 840px; max-height: 92vh; overflow-y: auto;
+                background: #1b1f24; border: 1px solid rgba(255,255,255,0.14);
+                border-radius: 14px; padding: 24px; box-shadow: 0 20px 60px rgba(0,0,0,0.6);
+            }
+        </style>
+
+        <div data-role="content">
+            <div class="content-primary">
+                <div class="sectionTitleContainer flex align-items-center" style="margin-bottom:0.5rem;">
+                    <h2 class="sectionTitle" style="margin:0;">Automations</h2>
+                </div>
+                <p style="opacity:0.7;margin:0 0 1rem;font-size:0.9rem;">
+                    Run tasks automatically on a schedule or when library events happen, using the visual builder or your own scripts.
+                </p>
+
+                <div class="mui-tabs" role="tablist">
+                    <button type="button" class="mui-tab mui-tab-active jfa-tab-btn" data-tab="automations">Automations</button>
+                    <button type="button" class="mui-tab jfa-tab-btn" data-tab="history">History &amp; Logs</button>
+                </div>
+
+                <div id="jfa-tab-automations">
+                    <div style="margin-bottom:1.5rem;display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;">
+                        <button type="button" id="jfa-btnNew" class="mui-btn-contained">+ New Automation</button>
+                        <div style="display:flex;align-items:center;gap:1rem;flex-wrap:wrap;">
+                            <span id="jfa-pendingLabel" style="font-size:0.875rem;opacity:0.7;">No pending changes</span>
+                            <button type="button" id="jfa-btnSave" class="mui-btn-contained" disabled>Save &amp; Apply</button>
+                        </div>
+                    </div>
+
+                    <div id="jfa-list"></div>
+                </div>
+
+                <div id="jfa-tab-history" style="display:none;">
+                    <div style="margin-bottom:1rem;display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;">
+                        <span style="font-size:0.85rem;opacity:0.7;">Recent automation loads, manual triggers, scheduled task runs, and errors (last 200 entries).</span>
+                        <div style="display:flex;gap:8px;">
+                            <button type="button" id="jfa-btnRefreshHistory" class="mui-btn-outlined">↻ Refresh</button>
+                            <button type="button" id="jfa-btnClearHistory" class="mui-btn-outlined mui-btn-outlined-danger">Clear History</button>
+                        </div>
+                    </div>
+                    <div id="jfa-history-list" style="background:#1e1e1e;border:1px solid rgba(255,255,255,0.12);border-radius:10px;overflow:hidden;"></div>
+                </div>
+            </div>
+        </div>
+
+        <div id="jfa-modal" class="jfa-modal-backdrop">
+            <div class="jfa-modal-box">
+                <h3 style="margin:0 0 16px;">Configure Automation</h3>
+
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px;">
+                    <div>
+                        <label class="inputLabel" for="jfa-ed-name">Name</label>
+                        <input type="text" id="jfa-ed-name" class="emby-input" />
+                    </div>
+                    <div>
+                        <label class="inputLabel" for="jfa-ed-mode">Mode</label>
+                        <select id="jfa-ed-mode" class="emby-select">
+                            <option value="visual">Visual Builder</option>
+                            <option value="script">Scripted</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div style="margin-bottom:14px;">
+                    <label class="inputLabel" for="jfa-ed-desc">Description</label>
+                    <input type="text" id="jfa-ed-desc" class="emby-input" placeholder="Optional notes" />
+                </div>
+
+                <div id="jfa-visual-pane">
+                    <!-- 1. TRIGGER -->
+                    <div style="padding:14px;border-radius:10px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);margin-bottom:12px;">
+                        <strong style="display:block;margin-bottom:10px;">1. Trigger (When…)</strong>
+                        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+                            <select id="jfa-ed-trig-type" class="emby-select" style="min-width:210px;">
+                                <option value="event">Jellyfin Event</option>
+                                <option value="time">Daily Time</option>
+                                <option value="days_time">Specific Days &amp; Time</option>
+                                <option value="date_time">Specific Date &amp; Time</option>
+                                <option value="interval">Interval Timer</option>
+                                <option value="cron">Cron Schedule</option>
+                                <option value="webhook">Inbound Webhook</option>
+                                <option value="bus">Internal Event Bus</option>
+                                <option value="startup">Server Startup</option>
+                                <option value="manual">Manual Only</option>
+                            </select>
+
+                            <div id="jfa-trig-event-wrap" style="flex:1;min-width:200px;">
+                                <select id="jfa-ed-trig-event" class="emby-select">
+                                    <option value="item.added">item.added (Library Item Added)</option>
+                                    <option value="item.updated">item.updated (Library Item Updated)</option>
+                                    <option value="item.removed">item.removed (Library Item Removed)</option>
+                                    <option value="playback.started">playback.started (Playback Started)</option>
+                                    <option value="playback.progress">playback.progress (Playback Progress)</option>
+                                    <option value="playback.stopped">playback.stopped (Playback Stopped)</option>
+                                    <option value="session.started">session.started (Client Connected)</option>
+                                    <option value="session.ended">session.ended (Client Disconnected)</option>
+                                    <option value="userdata.saved">userdata.saved (Watched / Favorite)</option>
+                                    <option value="task.completed">task.completed (Scheduled Task Finished)</option>
+                                </select>
+                            </div>
+
+                            <div id="jfa-trig-time-wrap" style="display:none;align-items:center;gap:8px;">
+                                <input type="time" id="jfa-ed-trig-time" class="emby-input" value="03:00" />
+                            </div>
+
+                            <div id="jfa-trig-date-wrap" style="display:none;">
+                                <input type="date" id="jfa-ed-trig-date" class="emby-input" />
+                            </div>
+
+                            <div id="jfa-trig-interval-wrap" style="display:none;align-items:center;gap:8px;">
+                                <input type="number" id="jfa-ed-trig-interval-val" class="emby-input" style="width:100px;" min="1" value="15" />
+                                <select id="jfa-ed-trig-interval-unit" class="emby-select" style="width:130px;">
+                                    <option value="seconds">Seconds</option>
+                                    <option value="minutes" selected>Minutes</option>
+                                    <option value="hours">Hours</option>
+                                </select>
+                            </div>
+
+                            <div id="jfa-trig-cron-wrap" style="display:none;flex:1;min-width:180px;">
+                                <input type="text" id="jfa-ed-trig-cron" class="emby-input" placeholder="0 * * * *" />
+                            </div>
+
+                            <div id="jfa-trig-webhook-wrap" style="display:none;flex:1;min-width:180px;">
+                                <input type="text" id="jfa-ed-trig-webhook" class="emby-input" placeholder="Webhook name (e.g. sonarr)" />
+                            </div>
+
+                            <div id="jfa-trig-bus-wrap" style="display:none;flex:1;min-width:180px;">
+                                <input type="text" id="jfa-ed-trig-bus" class="emby-input" placeholder="Bus event name (e.g. custom.sync)" />
+                            </div>
+                        </div>
+
+                        <div id="jfa-trig-days-wrap" class="jfa-day-pills" style="display:none;margin-top:10px;"></div>
+                    </div>
+
+                    <!-- 2. CONDITIONS -->
+                    <div style="padding:14px;border-radius:10px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);margin-bottom:12px;">
+                        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+                            <strong>2. Conditions (And if… all must match)</strong>
+                            <button type="button" id="jfa-ed-addCond" class="mui-btn-outlined">+ Add Condition</button>
+                        </div>
+                        <div id="jfa-conds-wrap"></div>
+                    </div>
+
+                    <!-- 3. ACTIONS -->
+                    <div style="padding:14px;border-radius:10px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);margin-bottom:14px;">
+                        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+                            <strong>3. Actions (Then do…)</strong>
+                            <button type="button" id="jfa-ed-addAction" class="mui-btn-outlined">+ Add Action</button>
+                        </div>
+                        <div id="jfa-actions-wrap"></div>
+                    </div>
+                </div>
+
+                <div id="jfa-script-pane" style="display:none;">
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+                        <select id="jfa-ed-lang" class="emby-select" style="width:180px;">
+                            <option value="js">JavaScript</option>
+                            <option value="ts">TypeScript</option>
+                            <option value="py">Python (IronPython)</option>
+                        </select>
+                        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                            <button type="button" class="mui-btn-outlined jfa-snippet-btn" data-snippet="jf.jellyfin">+ jf.jellyfin</button>
+                            <button type="button" class="mui-btn-outlined jfa-snippet-btn" data-snippet="jf.db">+ jf.db</button>
+                            <button type="button" class="mui-btn-outlined jfa-snippet-btn" data-snippet="jf.scheduler">+ jf.scheduler</button>
+                            <button type="button" class="mui-btn-outlined jfa-snippet-btn" data-snippet="jf.http">+ jf.http</button>
+                            <button type="button" class="mui-btn-outlined jfa-snippet-btn" data-snippet="jf.routes">+ jf.routes</button>
+                        </div>
+                    </div>
+                    <textarea id="jfa-ed-code" rows="12" style="width:100%;font-family:monospace;font-size:13px;background:#111418;color:#e2e8f0;border:1px solid rgba(255,255,255,0.16);border-radius:8px;padding:10px;"></textarea>
+                </div>
+
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:16px;flex-wrap:wrap;">
+                    <button type="button" id="jfa-ed-convert" class="mui-btn-outlined">Convert to Script</button>
+                    <div style="display:flex;gap:10px;">
+                        <button type="button" id="jfa-ed-cancel" class="mui-btn-outlined">Cancel</button>
+                        <button type="button" id="jfa-ed-ok" class="mui-btn-contained">Apply to List</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <script>
+            /* @include automations/automationsApp.js */
+        </script>
+    </div>
+</body>
+
+</html>

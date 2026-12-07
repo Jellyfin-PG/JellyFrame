@@ -29,7 +29,7 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
 {
     public sealed class ServerModLoader : IDisposable
     {
-        private readonly ConcurrentDictionary<string, JsRuntime> _runtimes
+        private readonly ConcurrentDictionary<string, IModRuntime> _runtimes
             = new(StringComparer.OrdinalIgnoreCase);
 
         // Per-mod crash tracking for optional auto-restart with backoff.
@@ -135,7 +135,7 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
                 var enabledSet = new HashSet<string>(enabledIds, StringComparer.OrdinalIgnoreCase);
 
                 foreach (var key in _runtimes.Keys)
-                    if (!enabledSet.Contains(key))
+                    if (!key.StartsWith("auto:", StringComparison.OrdinalIgnoreCase) && !enabledSet.Contains(key))
                         await DisableModCoreAsync(key);
 
                 var serverMods = new List<ModEntry>();
@@ -181,8 +181,44 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
                 return;
             }
 
+            var csharpFiles = new List<ModFileEntry>();
+            var pythonFiles = new List<ModFileEntry>();
+            var wasmFiles = new List<ModFileEntry>();
+            var scriptFiles = new List<ModFileEntry>();
+            foreach (var f in serverFiles)
+            {
+                var ft = f.Type?.Trim().ToLowerInvariant() ?? string.Empty;
+                var urlNoQuery = (f.Url ?? string.Empty).Split('?')[0];
+                if (ft == "servercs" || ft == "serverdll" || urlNoQuery.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                    csharpFiles.Add(f);
+                else if (ft == "serverpy" || ft == "python" || urlNoQuery.EndsWith(".py", StringComparison.OrdinalIgnoreCase))
+                    pythonFiles.Add(f);
+                else if (ft == "serverrust" || ft == "servergo" || ft == "serverwasm" || ft == "wasm" || urlNoQuery.EndsWith(".wasm", StringComparison.OrdinalIgnoreCase))
+                    wasmFiles.Add(f);
+                else
+                    scriptFiles.Add(f);
+            }
+
+            if (csharpFiles.Count > 0)
+            {
+                await LoadCSharpModAsync(mod, csharpFiles, modVars, ct);
+                return;
+            }
+
+            if (pythonFiles.Count > 0)
+            {
+                await LoadPythonModAsync(mod, pythonFiles, modVars, ct);
+                return;
+            }
+
+            if (wasmFiles.Count > 0)
+            {
+                await LoadWasmModAsync(mod, wasmFiles, modVars, ct);
+                return;
+            }
+
             var scripts = new List<string>();
-            foreach (var sFile in serverFiles)
+            foreach (var sFile in scriptFiles)
             {
                 _logger.LogInformation("[JellyFrame] Fetching server script for {Id} from {Url}", mod.Id, sFile.Url);
                 try
@@ -192,6 +228,11 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
                     {
                         _logger.LogError("[JellyFrame] Server script empty or fetch failed for {Id} from {Url}", mod.Id, sFile.Url);
                         continue;
+                    }
+                    if (ModInjector.IsTypeScriptEntry(sFile))
+                    {
+                        _logger.LogInformation("[JellyFrame] Transpiling TypeScript server mod for {Id}", mod.Id);
+                        script = TypeScriptTranspiler.Transpile(script);
                     }
                     scripts.Add(script);
                 }
@@ -271,6 +312,284 @@ namespace Jellyfin.Plugin.JellyFrame.Runtime
 
             _logger.LogInformation("[JellyFrame] Server mod loaded: {Id} — {Routes} route(s)",
                 mod.Id, routes.Routes.Count);
+        }
+
+        private async Task LoadCSharpModAsync(
+            ModEntry mod,
+            List<ModFileEntry> csharpFiles,
+            Dictionary<string, Dictionary<string, string>> modVars,
+            CancellationToken ct)
+        {
+            var vars = BuildVarMap(mod, modVars);
+            var store = new StoreSurface(mod.Id, _paths);
+            var userStore = new UserStoreSurface(mod.Id, _paths);
+            var cache = new CacheSurface();
+            var log = new LogSurface(_logger, mod.Id);
+            var kv = new KvSurface(mod.Id, _paths);
+            var http = new HttpSurface();
+            var routes = new RoutesSurface(mod.Id);
+            var scheduler = new SchedulerSurface(mod.Id, _logger);
+            var bus = new EventBusSurface(mod.Id, _logger);
+            var webhooks = new WebhookSurface(mod.Id, _logger);
+            var rpc = new RpcSurface(mod.Id, _logger);
+            var filesystem = new FileSystemSurface(mod.Id, _logger);
+            var os = new OsSurface(mod.Id, _logger);
+            var db = new DbSurface(mod.Id, _paths, _logger);
+            var sharedDb = new DbSurface(mod.Id, _paths, _logger, isShared: true);
+            var perms = new PermissionSurface(mod.Id, mod.Permissions);
+            var jellyfin = new JellyfinSurface(
+                _library, _userData, _users, _sessions,
+                _subtitles, _encoder, _playlists, _dto,
+                _collections, _providers, _activity, _tasks, _devices,
+                _tvSeries, _liveTv, _mediaSources, _fileSystem, _logger);
+
+            _modRegistry[mod.Id] = (mod, modVars);
+
+            var context = new JellyFrameContext(
+                mod.Id, vars, jellyfin, routes, store, userStore,
+                kv, cache, http, log, scheduler, bus, webhooks, rpc,
+                filesystem, os, db, sharedDb, perms);
+            var runtime = new CSharpModRuntime(context, _logger);
+            runtime.RestartOnCrash = mod.RestartOnCrash;
+
+            try
+            {
+                using var httpClient = new System.Net.Http.HttpClient();
+                foreach (var csFile in csharpFiles)
+                {
+                    byte[] bytes;
+                    if (System.IO.File.Exists(csFile.Url))
+                        bytes = await System.IO.File.ReadAllBytesAsync(csFile.Url, ct);
+                    else
+                        bytes = await httpClient.GetByteArrayAsync(csFile.Url, ct);
+
+                    runtime.LoadAssembly(bytes);
+                }
+            }
+            catch (Exception ex)
+            {
+                RecordCrash(mod.Id, ex.Message, mod.RestartOnCrash, modVars);
+                runtime.Dispose();
+                throw;
+            }
+
+            _runtimes[mod.Id] = runtime;
+        }
+
+        private async Task LoadPythonModAsync(
+            ModEntry mod,
+            List<ModFileEntry> pythonFiles,
+            Dictionary<string, Dictionary<string, string>> modVars,
+            CancellationToken ct)
+        {
+            var context = CreateContextForMod(mod, modVars);
+            var runtime = new PythonModRuntime(context, _logger) { RestartOnCrash = mod.RestartOnCrash };
+
+            try
+            {
+                foreach (var pyFile in pythonFiles)
+                {
+                    var script = await ModResourceCache.GetFileAsync(mod, pyFile, vars: null, _paths);
+                    if (!string.IsNullOrWhiteSpace(script))
+                        runtime.LoadScript(script);
+                }
+            }
+            catch (Exception ex)
+            {
+                RecordCrash(mod.Id, ex.Message, mod.RestartOnCrash, modVars);
+                runtime.Dispose();
+                throw;
+            }
+
+            _runtimes[mod.Id] = runtime;
+        }
+
+        private async Task LoadWasmModAsync(
+            ModEntry mod,
+            List<ModFileEntry> wasmFiles,
+            Dictionary<string, Dictionary<string, string>> modVars,
+            CancellationToken ct)
+        {
+            var context = CreateContextForMod(mod, modVars);
+            var runtime = new WasmModRuntime(context, _logger) { RestartOnCrash = mod.RestartOnCrash };
+
+            try
+            {
+                using var httpClient = new System.Net.Http.HttpClient();
+                foreach (var wFile in wasmFiles)
+                {
+                    byte[] bytes = System.IO.File.Exists(wFile.Url)
+                        ? await System.IO.File.ReadAllBytesAsync(wFile.Url, ct)
+                        : await httpClient.GetByteArrayAsync(wFile.Url, ct);
+
+                    runtime.LoadWasm(bytes);
+                }
+            }
+            catch (Exception ex)
+            {
+                RecordCrash(mod.Id, ex.Message, mod.RestartOnCrash, modVars);
+                runtime.Dispose();
+                throw;
+            }
+
+            _runtimes[mod.Id] = runtime;
+        }
+
+        public async Task LoadAutomationsAsync(IEnumerable<AutomationEntry> automations, CancellationToken ct = default)
+        {
+            await _loadLock.WaitAsync(ct);
+            try
+            {
+                var enabledMap = new Dictionary<string, AutomationEntry>(StringComparer.OrdinalIgnoreCase);
+                if (automations != null)
+                {
+                    foreach (var a in automations)
+                    {
+                        if (a != null && a.Enabled && !string.IsNullOrWhiteSpace(a.Id))
+                            enabledMap["auto:" + a.Id.Trim()] = a;
+                    }
+                }
+
+                foreach (var key in _runtimes.Keys)
+                {
+                    if (key.StartsWith("auto:", StringComparison.OrdinalIgnoreCase) && !enabledMap.ContainsKey(key))
+                        await DisableModCoreAsync(key);
+                }
+
+                foreach (var kv in enabledMap)
+                {
+                    if (ct.IsCancellationRequested) break;
+                    var runtimeId = kv.Key;
+                    var entry = kv.Value;
+
+                    if (_runtimes.TryRemove(runtimeId, out var old))
+                        old.Dispose();
+
+                    var perms = entry.Permissions != null && entry.Permissions.Count > 0
+                        ? entry.Permissions
+                        : new List<string>(PermissionSurface.All);
+
+                    var syntheticMod = new ModEntry
+                    {
+                        Id = runtimeId,
+                        Name = entry.Name,
+                        Permissions = perms,
+                        RestartOnCrash = false
+                    };
+
+                    var context = CreateContextForMod(syntheticMod, new Dictionary<string, Dictionary<string, string>>());
+                    var lang = (entry.Language ?? "js").Trim().ToLowerInvariant();
+                    var isVisual = !string.Equals(entry.Mode, "script", StringComparison.OrdinalIgnoreCase);
+
+                    try
+                    {
+                        if (!isVisual && (lang == "py" || lang == "python"))
+                        {
+                            var py = new PythonModRuntime(context, _logger);
+                            py.LoadScript(entry.Code ?? string.Empty);
+                            _runtimes[runtimeId] = py;
+                        }
+                        else
+                        {
+                            var jsCode = isVisual
+                                ? AutomationCompiler.CompileVisualToJs(entry)
+                                : (lang == "ts" ? TypeScriptTranspiler.Transpile(entry.Code ?? string.Empty) : (entry.Code ?? string.Empty));
+                            var js = new JsRuntime(context, _logger);
+                            js.LoadScript(jsCode);
+                            _runtimes[runtimeId] = js;
+                        }
+
+                        _logger.LogInformation("[JellyFrame] Loaded automation '{Name}' ({Id})", entry.Name, entry.Id);
+                        AutomationHistory.Record(entry.Id, entry.Name, "load", "ok", "Automation loaded (" + (isVisual ? "visual" : lang) + ")");
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "[JellyFrame] Failed to load automation '{Name}' ({Id})", entry.Name, entry.Id);
+                        AutomationHistory.Record(entry.Id, entry.Name, "load", "error", ex.Message);
+                    }
+                }
+            }
+            finally
+            {
+                _loadLock.Release();
+            }
+        }
+
+        public async Task<(bool Ok, string Message)> RunAutomationNowAsync(string id, string trigger = "manual")
+        {
+            if (string.IsNullOrWhiteSpace(id))
+                return (false, "Automation ID is required.");
+
+            var cleanId = id.StartsWith("auto:", StringComparison.OrdinalIgnoreCase) ? id.Substring(5) : id.Trim();
+            var runtimeId = "auto:" + cleanId;
+            if (!_runtimes.TryGetValue(runtimeId, out var runtime) || !runtime.IsLoaded)
+            {
+                AutomationHistory.Record(cleanId, cleanId, trigger, "error", "Not enabled or not loaded.");
+                return (false, "Automation is not enabled or not loaded. Save & Apply first.");
+            }
+
+            try
+            {
+                if (runtime is JsRuntime)
+                {
+                    new EventBusSurface("automation-runner", _logger).Emit("automation.run." + cleanId, new { trigger });
+                    AutomationHistory.Record(cleanId, cleanId, trigger, "ok", "Triggered via " + trigger);
+                    return (true, "Triggered automation '" + cleanId + "'.");
+                }
+
+                await runtime.FireEventAsync("automation.manual", new { trigger });
+                AutomationHistory.Record(cleanId, cleanId, trigger, "ok", "Triggered via " + trigger);
+                return (true, "Triggered automation '" + cleanId + "'.");
+            }
+            catch (Exception ex)
+            {
+                AutomationHistory.Record(cleanId, cleanId, trigger, "error", ex.Message);
+                return (false, ex.Message);
+            }
+        }
+
+        public List<ModHealthSnapshot> GetAutomationHealthSnapshots()
+        {
+            var list = new List<ModHealthSnapshot>();
+            foreach (var kv in _runtimes)
+            {
+                if (kv.Key.StartsWith("auto:", StringComparison.OrdinalIgnoreCase))
+                    list.Add(kv.Value.GetHealthSnapshot());
+            }
+            return list;
+        }
+
+        private JellyFrameContext CreateContextForMod(ModEntry mod, Dictionary<string, Dictionary<string, string>> modVars)
+        {
+            var vars = BuildVarMap(mod, modVars);
+            var store = new StoreSurface(mod.Id, _paths);
+            var userStore = new UserStoreSurface(mod.Id, _paths);
+            var cache = new CacheSurface();
+            var log = new LogSurface(_logger, mod.Id);
+            var kv = new KvSurface(mod.Id, _paths);
+            var http = new HttpSurface();
+            var routes = new RoutesSurface(mod.Id);
+            var scheduler = new SchedulerSurface(mod.Id, _logger);
+            var bus = new EventBusSurface(mod.Id, _logger);
+            var webhooks = new WebhookSurface(mod.Id, _logger);
+            var rpc = new RpcSurface(mod.Id, _logger);
+            var filesystem = new FileSystemSurface(mod.Id, _logger);
+            var os = new OsSurface(mod.Id, _logger);
+            var db = new DbSurface(mod.Id, _paths, _logger);
+            var sharedDb = new DbSurface(mod.Id, _paths, _logger, isShared: true);
+            var perms = new PermissionSurface(mod.Id, mod.Permissions);
+            var jellyfin = new JellyfinSurface(
+                _library, _userData, _users, _sessions,
+                _subtitles, _encoder, _playlists, _dto,
+                _collections, _providers, _activity, _tasks, _devices,
+                _tvSeries, _liveTv, _mediaSources, _fileSystem, _logger);
+
+            _modRegistry[mod.Id] = (mod, modVars);
+
+            return new JellyFrameContext(
+                mod.Id, vars, jellyfin, routes, store, userStore,
+                kv, cache, http, log, scheduler, bus, webhooks, rpc,
+                filesystem, os, db, sharedDb, perms);
         }
 
         public async Task EnableModAsync(ModEntry mod, Dictionary<string, Dictionary<string, string>> modVars)
