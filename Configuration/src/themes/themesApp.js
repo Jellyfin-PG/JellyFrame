@@ -176,12 +176,15 @@
             if (window.JellyFrameAi) {
                 window.JellyFrameAi.checkStatus().then(function (ok) {
                     var genBtn = el('jft-btnAiGenerate');
-                    if (genBtn) genBtn.style.display = ok ? 'inline-flex' : 'none';
-                    if (ok && !genBtn.__aiWired) {
-                        genBtn.__aiWired = true;
-                        genBtn.addEventListener('click', function () {
-                            window.JellyFrameAi.openModal({ kind: 'theme', onApplied: initThemesPage });
-                        });
+                    if (genBtn) {
+                        genBtn.disabled = !ok;
+                        genBtn.style.display = ok ? 'inline-flex' : 'none';
+                        if (ok && !genBtn.__aiWired) {
+                            genBtn.__aiWired = true;
+                            genBtn.addEventListener('click', function () {
+                                window.JellyFrameAi.openModal({ kind: 'theme', onApplied: initThemesPage });
+                            });
+                        }
                     }
                     render();
                 });

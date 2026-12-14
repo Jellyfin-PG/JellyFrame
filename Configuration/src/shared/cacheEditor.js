@@ -240,14 +240,12 @@ function openCacheEditor(itemId, itemName, kind) {
         });
     });
 
+    aiUpdateBtn.disabled = true;
     if (window.JellyFrameAi) {
-        if (window.JellyFrameAi._configured) {
-            aiUpdateBtn.style.display = 'inline-flex';
-        } else {
-            window.JellyFrameAi.checkStatus().then(function (ok) {
-                if (ok) aiUpdateBtn.style.display = 'inline-flex';
-            });
-        }
+        window.JellyFrameAi.checkStatus().then(function (ok) {
+            aiUpdateBtn.disabled = !ok;
+            aiUpdateBtn.style.display = ok ? 'inline-flex' : 'none';
+        });
     }
 
     header.appendChild(titleEl);

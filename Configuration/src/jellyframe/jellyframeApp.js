@@ -27,7 +27,12 @@
 
     function syncAiProviderUi() {
         var prov = el('aiProvider').value;
+        var isDisabled = (prov === 'none' || !prov);
         el('aiCustomUrlGroup').style.display = prov === 'custom' ? 'block' : 'none';
+        el('aiModel').disabled = isDisabled;
+        el('aiApiKey').disabled = isDisabled;
+        el('aiBaseUrl').disabled = isDisabled;
+        el('btnTestAiConfig').disabled = isDisabled;
         var placeholders = {
             openai: 'gpt-4o',
             anthropic: 'claude-sonnet-4-20250514',

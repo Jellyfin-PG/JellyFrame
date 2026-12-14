@@ -4,7 +4,7 @@
     window.JellyFrameAi = {
         _configured: false,
         checkStatus: function () {
-            var url = ApiClient.getUrl('JellyFrame/api/ai/status');
+            var url = ApiClient.getUrl('JellyFrame/api/ai/status') + '?_=' + Date.now();
             return ApiClient.ajax({ type: 'GET', url: url, dataType: 'json' }).then(function (raw) {
                 var res = typeof raw === 'string' ? JSON.parse(raw) : raw;
                 var cfg = !!(res && (res.configured || res.Configured));

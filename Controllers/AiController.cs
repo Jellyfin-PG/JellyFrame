@@ -28,6 +28,7 @@ namespace Jellyfin.Plugin.JellyFrame.Controllers
         [HttpGet("status")]
         public IActionResult GetStatus()
         {
+            Response.Headers["Cache-Control"] = "no-store, no-cache, must-revalidate";
             var config = Plugin.Instance?.Configuration;
             var paths = Plugin.Instance?.AppPaths;
             if (config == null || paths == null)

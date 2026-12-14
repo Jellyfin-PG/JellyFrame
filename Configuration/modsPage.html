@@ -277,6 +277,13 @@
                 border-color: var(--mui-palette-primary-main) !important;
             }
 
+            .jfModsPage .mui-btn-outlined:disabled,
+            button.mui-btn-outlined:disabled {
+                opacity: 0.38 !important;
+                cursor: not-allowed !important;
+                pointer-events: none !important;
+            }
+
             .jfModsPage .mui-btn-outlined-danger,
             button.mui-btn-outlined-danger {
                 color: var(--mui-palette-error-main) !important;
@@ -1505,14 +1512,12 @@ function openCacheEditor(itemId, itemName, kind) {
         });
     });
 
+    aiUpdateBtn.disabled = true;
     if (window.JellyFrameAi) {
-        if (window.JellyFrameAi._configured) {
-            aiUpdateBtn.style.display = 'inline-flex';
-        } else {
-            window.JellyFrameAi.checkStatus().then(function (ok) {
-                if (ok) aiUpdateBtn.style.display = 'inline-flex';
-            });
-        }
+        window.JellyFrameAi.checkStatus().then(function (ok) {
+            aiUpdateBtn.disabled = !ok;
+            aiUpdateBtn.style.display = ok ? 'inline-flex' : 'none';
+        });
     }
 
     header.appendChild(titleEl);
@@ -1751,7 +1756,7 @@ function openCacheEditor(itemId, itemName, kind) {
     window.JellyFrameAi = {
         _configured: false,
         checkStatus: function () {
-            var url = ApiClient.getUrl('JellyFrame/api/ai/status');
+            var url = ApiClient.getUrl('JellyFrame/api/ai/status') + '?_=' + Date.now();
             return ApiClient.ajax({ type: 'GET', url: url, dataType: 'json' }).then(function (raw) {
                 var res = typeof raw === 'string' ? JSON.parse(raw) : raw;
                 var cfg = !!(res && (res.configured || res.Configured));
@@ -2022,12 +2027,15 @@ function openCacheEditor(itemId, itemName, kind) {
         if (window.JellyFrameAi) {
             window.JellyFrameAi.checkStatus().then(function (ok) {
                 var genBtn = el('mm-btnAiGenerate');
-                if (genBtn) genBtn.style.display = ok ? 'inline-flex' : 'none';
-                if (ok && !genBtn.__aiWired) {
-                    genBtn.__aiWired = true;
-                    genBtn.addEventListener('click', function () {
-                        window.JellyFrameAi.openModal({ kind: 'mod', onApplied: loadConfig });
-                    });
+                if (genBtn) {
+                    genBtn.disabled = !ok;
+                    genBtn.style.display = ok ? 'inline-flex' : 'none';
+                    if (ok && !genBtn.__aiWired) {
+                        genBtn.__aiWired = true;
+                        genBtn.addEventListener('click', function () {
+                            window.JellyFrameAi.openModal({ kind: 'mod', onApplied: loadConfig });
+                        });
+                    }
                 }
                 render();
             });

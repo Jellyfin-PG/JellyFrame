@@ -214,12 +214,15 @@
             }
 
             .jfConfigPage .mui-btn-primary:disabled,
-            button.mui-btn-primary:disabled {
-                background-color: rgba(255, 255, 255, 0.12) !important;
-                color: rgba(255, 255, 255, 0.3) !important;
-                box-shadow: none !important;
-                cursor: default !important;
+            button.mui-btn-primary:disabled,
+            .jfConfigPage button:disabled,
+            .jfConfigPage .emby-button:disabled,
+            .jfConfigPage .emby-input:disabled,
+            .jfConfigPage .emby-select:disabled {
+                opacity: 0.38 !important;
+                cursor: not-allowed !important;
                 pointer-events: none !important;
+                box-shadow: none !important;
                 transform: none !important;
             }
 
