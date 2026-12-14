@@ -28,5 +28,13 @@ namespace Jellyfin.Plugin.JellyFrame.Configuration
         public bool UseLoomInjector { get; set; } = false;
 
         public bool DebugLogging { get; set; } = false;
+
+        public string AiProvider { get; set; } = "none";
+
+        public string AiModel { get; set; } = string.Empty;
+
+        public string AiCustomBaseUrl { get; set; } = string.Empty;
+
+        public string AiApiKeyEncrypted { get; set; } = string.Empty;
     }
 }

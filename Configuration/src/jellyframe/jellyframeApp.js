@@ -21,7 +21,83 @@
             el('saveStatus').textContent = 'Failed to load configuration.';
             el('saveStatus').style.color = '#ef5350';
         });
+
+        loadAiStatus();
     }
+
+    function syncAiProviderUi() {
+        var prov = el('aiProvider').value;
+        el('aiCustomUrlGroup').style.display = prov === 'custom' ? 'block' : 'none';
+        var placeholders = {
+            openai: 'gpt-4o',
+            anthropic: 'claude-sonnet-4-20250514',
+            gemini: 'gemini-2.5-flash',
+            custom: 'llama3.2'
+        };
+        if (placeholders[prov]) el('aiModel').placeholder = placeholders[prov];
+    }
+
+    function loadAiStatus() {
+        ApiClient.ajax({ type: 'GET', url: ApiClient.getUrl('JellyFrame/api/ai/status'), dataType: 'json' }).then(function (raw) {
+            var res = typeof raw === 'string' ? JSON.parse(raw) : raw;
+            el('aiProvider').value = res.provider || res.Provider || 'none';
+            el('aiModel').value = res.model || res.Model || '';
+            el('aiBaseUrl').value = res.baseUrl || res.BaseUrl || '';
+            el('aiApiKey').value = '';
+            var hasKey = !!(res.hasKey || res.HasKey);
+            var hint = res.keyHint || res.KeyHint || '';
+            el('aiKeyBadge').textContent = hasKey ? ('Encrypted key saved (' + hint + ')') : 'No key saved';
+            el('aiKeyBadge').style.color = hasKey ? '#66bb6a' : 'rgba(255,255,255,0.5)';
+            syncAiProviderUi();
+        }).catch(function () { });
+    }
+
+    el('aiProvider').addEventListener('change', syncAiProviderUi);
+
+    el('btnSaveAiConfig').addEventListener('click', function () {
+        var status = el('aiSaveStatus');
+        status.textContent = 'Saving AI settings...';
+        status.style.color = '';
+        ApiClient.ajax({
+            type: 'POST',
+            url: ApiClient.getUrl('JellyFrame/api/ai/config'),
+            data: JSON.stringify({
+                provider: el('aiProvider').value,
+                model: el('aiModel').value.trim(),
+                baseUrl: el('aiBaseUrl').value.trim(),
+                apiKey: el('aiApiKey').value
+            }),
+            contentType: 'application/json',
+            dataType: 'json'
+        }).then(function () {
+            status.textContent = 'AI settings saved (encrypted).';
+            status.style.color = '#66bb6a';
+            loadAiStatus();
+        }).catch(function () {
+            status.textContent = 'Failed to save AI settings.';
+            status.style.color = '#ef5350';
+        });
+    });
+
+    el('btnTestAiConfig').addEventListener('click', function () {
+        var status = el('aiSaveStatus');
+        status.textContent = 'Testing connection...';
+        status.style.color = '';
+        ApiClient.ajax({
+            type: 'POST',
+            url: ApiClient.getUrl('JellyFrame/api/ai/test'),
+            dataType: 'json'
+        }).then(function (raw) {
+            var res = typeof raw === 'string' ? JSON.parse(raw) : raw;
+            status.textContent = (res && (res.message || res.Message)) || 'Connected!';
+            status.style.color = '#66bb6a';
+        }).catch(function (xhr) {
+            var msg = 'Connection failed.';
+            try { if (xhr && xhr.responseText) { var e = JSON.parse(xhr.responseText); msg = e.message || e.Message || msg; } } catch (ex) { }
+            status.textContent = msg;
+            status.style.color = '#ef5350';
+        });
+    });
 
     // Bind Toggle Event
     el('loomToggle').addEventListener('click', function () {

@@ -1,4 +1,5 @@
 using Jint;
+using Jellyfin.Plugin.JellyFrame.Controllers;
 using Jellyfin.Plugin.JellyFrame.Runtime;
 using Jellyfin.Plugin.JellyFrame.Services;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -236,6 +237,281 @@ def on_start(ctx):
             var task = new AutomationScheduledTask();
             Assert.Equal("JellyFrameRunAutomations", task.Key);
             Assert.Equal("JellyFrame", task.Category);
+        }
+
+        [Fact]
+        public void AiKeyVault_Encrypts_And_Decrypts_With_Aes256Gcm_And_Detects_Tamper()
+        {
+            var tempRoot = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "jf-vault-test-" + System.Guid.NewGuid().ToString("N"));
+            System.IO.Directory.CreateDirectory(tempRoot);
+            try
+            {
+                var paths = new TestAppPaths(tempRoot);
+                const string secret = "sk-test-quantum-safe-1234567890";
+                var enc = AiKeyVault.Encrypt(secret, paths);
+
+                Assert.StartsWith("pqv1:", enc);
+                Assert.DoesNotContain(secret, enc);
+                Assert.Equal(secret, AiKeyVault.Decrypt(enc, paths));
+                Assert.Equal("...7890", AiKeyVault.MaskHint(secret));
+
+                // Tampered ciphertext must fail authentication and return empty string
+                var tampered = enc.Substring(0, enc.Length - 2) + (enc.EndsWith("AA") ? "BB" : "AA");
+                Assert.Equal(string.Empty, AiKeyVault.Decrypt(tampered, paths));
+            }
+            finally
+            {
+                try { System.IO.Directory.Delete(tempRoot, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void AiContextBuilder_And_Parser_Work_For_Mods_And_Themes()
+        {
+            var modPrompt = AiContextBuilder.BuildSystemPrompt("mod", "Server TypeScript");
+            Assert.Contains("jf.db", modPrompt);
+            Assert.Contains("Server TypeScript", modPrompt);
+
+            var themePrompt = AiContextBuilder.BuildSystemPrompt("theme");
+            Assert.Contains("THEME RULES", themePrompt);
+
+            var parsed = AiLlmService.ParseGeneratedPackage("```json\n{\"summary\":\"ok\",\"id\":\"ai-test\",\"name\":\"AI Test\",\"files\":[{\"filename\":\"main.css\",\"type\":\"css\",\"content\":\"body{}\"}]}\n```");
+            Assert.Equal("ai-test", parsed.Id);
+            Assert.Single(parsed.Files);
+        }
+
+        [Fact]
+        public void AiVirtualContext_Builds_Full_Then_Delta_And_Resets_On_Model_Change()
+        {
+            var tempRoot = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "jf-vdoc-test-" + System.Guid.NewGuid().ToString("N"));
+            var aiDir = System.IO.Path.Combine(tempRoot, "JellyFrame", "ai-mods", "my-mod");
+            System.IO.Directory.CreateDirectory(aiDir);
+            System.IO.File.WriteAllText(System.IO.Path.Combine(aiDir, "style.css"), "body { color: red; }");
+
+            try
+            {
+                var paths = new TestAppPaths(tempRoot);
+                var cfg = new Jellyfin.Plugin.JellyFrame.Configuration.PluginConfiguration
+                {
+                    AiProvider = "openai",
+                    AiModel = "gpt-4o"
+                };
+
+                var v1 = AiContextBuilder.BuildVersionedContext("mod", "first edit", "my-mod", null, 0, cfg, paths);
+                Assert.Equal("full", v1.Mode);
+                Assert.Equal(1, v1.ContextVersion);
+
+                var v2 = AiContextBuilder.BuildVersionedContext("mod", "second edit", "my-mod", null, v1.ContextVersion, cfg, paths);
+                Assert.Equal("delta", v2.Mode);
+                Assert.Equal(2, v2.ContextVersion);
+                Assert.True(v2.SavedChars > 0);
+                Assert.Contains("UNCHANGED FILES (skipped): style.css", v2.UserPrompt);
+
+                // Switching model forces a fresh full baseline
+                cfg.AiModel = "gpt-4.1";
+                var v3 = AiContextBuilder.BuildVersionedContext("mod", "third edit", "my-mod", null, v2.ContextVersion, cfg, paths);
+                Assert.Equal("full", v3.Mode);
+                Assert.Equal(3, v3.ContextVersion);
+            }
+            finally
+            {
+                try { System.IO.Directory.Delete(tempRoot, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public async System.Threading.Tasks.Task Ai_EndToEnd_Create_And_Update_Mod_Works_With_Local_Cache()
+        {
+            var tempRoot = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "jf-e2e-mod-" + System.Guid.NewGuid().ToString("N"));
+            System.IO.Directory.CreateDirectory(tempRoot);
+            try
+            {
+                var paths = new TestAppPaths(tempRoot);
+                var cfg = new Jellyfin.Plugin.JellyFrame.Configuration.PluginConfiguration
+                {
+                    AiProvider = "openai",
+                    AiModel = "gpt-4o"
+                };
+
+                // 1. Create prompt -> parse -> apply
+                var createCtx = AiContextBuilder.BuildVersionedContext("mod", "create banner", null, "CSS + TypeScript", 0, cfg, paths);
+                Assert.Equal("full", createCtx.Mode);
+
+                var createdPkg = AiLlmService.ParseGeneratedPackage(@"{
+                    ""summary"": ""Created banner mod"",
+                    ""id"": ""ai-e2e-mod"",
+                    ""name"": ""AI E2E Mod"",
+                    ""version"": ""1.0.0"",
+                    ""vars"": [{ ""key"": ""ACCENT"", ""name"": ""Accent"", ""default"": ""#00a4dc"" }],
+                    ""files"": [
+                        { ""filename"": ""banner.css"", ""type"": ""css"", ""content"": "".jf{color:{{ACCENT}};}"" },
+                        { ""filename"": ""banner.ts"", ""type"": ""ts"", ""content"": ""const x: string = 'ok';"" }
+                    ]
+                }");
+
+                var baseDir = System.IO.Path.Combine(tempRoot, "JellyFrame", "ai-mods", "ai-e2e-mod");
+                System.IO.Directory.CreateDirectory(baseDir);
+                var savedFiles = new System.Collections.Generic.Dictionary<string, string>(System.StringComparer.OrdinalIgnoreCase);
+                foreach (var f in createdPkg.Files)
+                {
+                    var p = System.IO.Path.Combine(baseDir, f.Filename);
+                    System.IO.File.WriteAllText(p, f.Content);
+                    savedFiles[f.Filename] = p;
+                }
+
+                AiController.ApplyModPackage(cfg, paths, "ai-e2e-mod", createdPkg, savedFiles, enable: true);
+                Assert.Contains("ai-e2e-mod", cfg.EnabledMods);
+                Assert.Contains("ai-e2e-mod", cfg.CachedMods);
+
+                // Verify ModResourceCache reads the local AI file and substitutes vars
+                var mods = System.Text.Json.JsonSerializer.Deserialize<System.Collections.Generic.List<ModEntry>>(
+                    cfg.CachedMods,
+                    new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                var mod = mods.Find(m => m.Id == "ai-e2e-mod");
+                Assert.NotNull(mod);
+
+                var vars = new System.Collections.Generic.Dictionary<string, string> { ["ACCENT"] = "#ff00aa" };
+                var css = await ModResourceCache.GetFileAsync(mod, mod.Files[0], vars, paths);
+                Assert.Equal(".jf{color:#ff00aa;}", css);
+
+                // 2. Update flow -> context builder must include existing manifest & files
+                var updateCtx = AiContextBuilder.BuildVersionedContext("mod", "change color", "ai-e2e-mod", "CSS + TypeScript", 0, cfg, paths);
+                Assert.Contains("CURRENT MANIFEST:", updateCtx.UserPrompt);
+                Assert.Contains("banner.css", updateCtx.UserPrompt);
+                Assert.Contains(".jf{color:{{ACCENT}};}", updateCtx.UserPrompt);
+
+                var updatedPkg = AiLlmService.ParseGeneratedPackage(@"{
+                    ""summary"": ""Updated banner mod"",
+                    ""id"": ""ai-e2e-mod"",
+                    ""name"": ""AI E2E Mod"",
+                    ""version"": ""1.0.1"",
+                    ""vars"": [{ ""key"": ""ACCENT"", ""name"": ""Accent"", ""default"": ""#00ff88"" }],
+                    ""files"": [
+                        { ""filename"": ""banner.css"", ""type"": ""css"", ""content"": "".jf{color:{{ACCENT}};padding:4px;}"" }
+                    ]
+                }");
+                var updatedSaved = new System.Collections.Generic.Dictionary<string, string>(System.StringComparer.OrdinalIgnoreCase);
+                var updatedPath = System.IO.Path.Combine(baseDir, "banner.css");
+                System.IO.File.WriteAllText(updatedPath, updatedPkg.Files[0].Content);
+                updatedSaved["banner.css"] = updatedPath;
+
+                AiController.ApplyModPackage(cfg, paths, "ai-e2e-mod", updatedPkg, updatedSaved, enable: true);
+                mods = System.Text.Json.JsonSerializer.Deserialize<System.Collections.Generic.List<ModEntry>>(
+                    cfg.CachedMods,
+                    new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                mod = mods.Find(m => m.Id == "ai-e2e-mod");
+                var updatedCss = await ModResourceCache.GetFileAsync(mod, mod.Files[0], new System.Collections.Generic.Dictionary<string, string> { ["ACCENT"] = "#123456" }, paths);
+                Assert.Equal(".jf{color:#123456;padding:4px;}", updatedCss);
+            }
+            finally
+            {
+                try { System.IO.Directory.Delete(tempRoot, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public async System.Threading.Tasks.Task Ai_EndToEnd_Create_And_Update_Theme_And_Addon_Works()
+        {
+            var tempRoot = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "jf-e2e-theme-" + System.Guid.NewGuid().ToString("N"));
+            System.IO.Directory.CreateDirectory(tempRoot);
+            try
+            {
+                var paths = new TestAppPaths(tempRoot);
+                var cfg = new Jellyfin.Plugin.JellyFrame.Configuration.PluginConfiguration
+                {
+                    AiProvider = "openai",
+                    AiModel = "gpt-4o"
+                };
+
+                var pkg = AiLlmService.ParseGeneratedPackage(@"{
+                    ""summary"": ""Created theme + addon"",
+                    ""id"": ""ai-e2e-theme"",
+                    ""name"": ""AI E2E Theme"",
+                    ""version"": ""1.0.0"",
+                    ""vars"": [{ ""key"": ""BG"", ""name"": ""BG"", ""default"": ""#111"" }],
+                    ""addons"": [{ ""id"": ""blur"", ""name"": ""Blur"", ""description"": ""Blur cards"", ""filename"": ""blur.css"" }],
+                    ""files"": [
+                        { ""filename"": ""theme.css"", ""type"": ""css"", ""content"": ""body{background:{{BG}};}"" },
+                        { ""filename"": ""blur.css"", ""type"": ""addon"", ""content"": "".card{backdrop-filter:blur(8px);}"" }
+                    ]
+                }");
+
+                var baseDir = System.IO.Path.Combine(tempRoot, "JellyFrame", "ai-themes", "ai-e2e-theme");
+                System.IO.Directory.CreateDirectory(baseDir);
+                var savedFiles = new System.Collections.Generic.Dictionary<string, string>(System.StringComparer.OrdinalIgnoreCase);
+                foreach (var f in pkg.Files)
+                {
+                    var p = System.IO.Path.Combine(baseDir, f.Filename);
+                    System.IO.File.WriteAllText(p, f.Content);
+                    savedFiles[f.Filename] = p;
+                }
+
+                AiController.ApplyThemePackage(cfg, paths, "ai-e2e-theme", pkg, savedFiles, activate: true);
+                Assert.Equal("ai-e2e-theme", cfg.ActiveTheme);
+
+                var themes = System.Text.Json.JsonSerializer.Deserialize<System.Collections.Generic.List<ThemeEntry>>(
+                    cfg.CachedThemes,
+                    new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                var theme = themes.Find(t => t.Id == "ai-e2e-theme");
+                Assert.NotNull(theme);
+                Assert.Single(theme.Addons);
+
+                var baseCss = await ThemeResourceCache.GetFileAsync(theme.Id, theme.Files[0], new System.Collections.Generic.Dictionary<string, string> { ["BG"] = "#222" }, paths, theme.Version);
+                Assert.Equal("body{background:#222;}", baseCss);
+
+                var addonCss = await ThemeResourceCache.GetAddonCssAsync(theme.Id, theme.Addons[0].Id, theme.Version, theme.Addons[0].CssUrl, null, paths);
+                Assert.Equal(".card{backdrop-filter:blur(8px);}", addonCss);
+
+                // Verify update context includes theme manifest and addon/base files
+                var updateCtx = AiContextBuilder.BuildVersionedContext("theme", "tweak blur", "ai-e2e-theme", null, 0, cfg, paths);
+                Assert.Contains("CURRENT MANIFEST:", updateCtx.UserPrompt);
+                Assert.Contains("theme.css", updateCtx.UserPrompt);
+                Assert.Contains("blur.css", updateCtx.UserPrompt);
+            }
+            finally
+            {
+                try { System.IO.Directory.Delete(tempRoot, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void AiController_Requires_Admin_Elevation_And_Never_Allows_Anonymous()
+        {
+            var ctrlType = typeof(AiController);
+            var authAttr = (Microsoft.AspNetCore.Authorization.AuthorizeAttribute)System.Attribute.GetCustomAttribute(
+                ctrlType, typeof(Microsoft.AspNetCore.Authorization.AuthorizeAttribute));
+
+            Assert.NotNull(authAttr);
+            Assert.Equal(MediaBrowser.Common.Api.Policies.RequiresElevation, authAttr.Policy);
+            Assert.Null(System.Attribute.GetCustomAttribute(ctrlType, typeof(Microsoft.AspNetCore.Authorization.AllowAnonymousAttribute)));
+
+            foreach (var method in ctrlType.GetMethods(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.DeclaredOnly))
+            {
+                Assert.Null(System.Attribute.GetCustomAttribute(method, typeof(Microsoft.AspNetCore.Authorization.AllowAnonymousAttribute)));
+            }
+        }
+
+        private sealed class TestAppPaths : MediaBrowser.Common.Configuration.IApplicationPaths
+        {
+            public TestAppPaths(string root) { DataPath = root; ProgramDataPath = root; WebPath = root; ProgramSystemPath = root; ImageCachePath = root; PluginsPath = root; PluginConfigurationsPath = root; LogDirectoryPath = root; ConfigurationDirectoryPath = root; SystemConfigurationFilePath = System.IO.Path.Combine(root, "system.xml"); CachePath = root; TempDirectory = root; VirtualDataPath = root; TrickplayPath = root; BackupPath = root; }
+            public string ProgramDataPath { get; }
+            public string WebPath { get; }
+            public string ProgramSystemPath { get; }
+            public string DataPath { get; }
+            public string ImageCachePath { get; }
+            public string PluginsPath { get; }
+            public string PluginConfigurationsPath { get; }
+            public string LogDirectoryPath { get; }
+            public string ConfigurationDirectoryPath { get; }
+            public string SystemConfigurationFilePath { get; }
+            public string CachePath { get; }
+            public string TempDirectory { get; }
+            public string VirtualDataPath { get; }
+            public string TrickplayPath { get; }
+            public string BackupPath { get; }
+            public void MakeSanitizedPath(string path) { }
+            public void MakeSanityCheckOrThrow() { }
+            public void CreateAndCheckMarker(string path, string markerName, bool recursive = false) { }
         }
     }
 }

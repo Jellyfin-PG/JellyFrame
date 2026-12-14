@@ -87,6 +87,19 @@
     function loadConfig() {
         switchTab('marketplace');
         Dashboard.showLoadingMsg();
+        if (window.JellyFrameAi) {
+            window.JellyFrameAi.checkStatus().then(function (ok) {
+                var genBtn = el('mm-btnAiGenerate');
+                if (genBtn) genBtn.style.display = ok ? 'inline-flex' : 'none';
+                if (ok && !genBtn.__aiWired) {
+                    genBtn.__aiWired = true;
+                    genBtn.addEventListener('click', function () {
+                        window.JellyFrameAi.openModal({ kind: 'mod', onApplied: loadConfig });
+                    });
+                }
+                render();
+            });
+        }
         fetchServerVersion().then(function (ver) {
             state.serverVersion = ver || '';
             if (state.mods && state.mods.length > 0) render();
@@ -484,6 +497,24 @@
             openPreviewModal(mod);
         });
         btnRow.appendChild(infoBtn);
+
+        if (window.JellyFrameAi && window.JellyFrameAi._configured) {
+            var aiBtn = document.createElement('button');
+            aiBtn.type = 'button';
+            aiBtn.style.cssText = 'padding:6px 10px;font-size:0.75rem;font-weight:600;border:1px solid rgba(206,147,216,0.5);border-radius:6px;background:rgba(206,147,216,0.12);color:#ce93d8;cursor:pointer;pointer-events:auto;display:inline-flex;align-items:center;justify-content:center;transition:all 150ms;';
+            aiBtn.textContent = 'AI Update';
+            aiBtn.title = 'Update this mod with AI';
+            aiBtn.addEventListener('click', function (e) {
+                e.stopPropagation();
+                window.JellyFrameAi.openModal({
+                    kind: 'mod',
+                    targetId: mod.id,
+                    targetName: mod.name || mod.id,
+                    onApplied: loadConfig
+                });
+            });
+            btnRow.appendChild(aiBtn);
+        }
 
         if (isOn && hasVars) {
             var cfgBtn = document.createElement('button');

@@ -239,7 +239,12 @@ namespace Jellyfin.Plugin.JellyFrame.Services
                 EvictStale(cacheDir, id, type, url);
 
                 string raw;
-                try { raw = await Http.GetStringAsync(url); }
+                try
+                {
+                    raw = File.Exists(url)
+                        ? await File.ReadAllTextAsync(url, Encoding.UTF8)
+                        : await Http.GetStringAsync(url);
+                }
                 catch (Exception ex)
                 {
                     Console.Error.WriteLine($"[JellyFrame:Theme] Failed to download {type} for '{id}': {ex.Message}");
