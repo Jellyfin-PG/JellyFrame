@@ -229,12 +229,19 @@ namespace Jellyfin.Plugin.JellyFrame.Services
                 string raw;
                 try
                 {
-                    using var request = new HttpRequestMessage(HttpMethod.Get, url);
-                    request.Headers.TryAddWithoutValidation("Cache-Control", "no-cache");
-                    request.Headers.TryAddWithoutValidation("Pragma", "no-cache");
-                    using var response = await Http.SendAsync(request);
-                    response.EnsureSuccessStatusCode();
-                    raw = await response.Content.ReadAsStringAsync();
+                    if (File.Exists(url))
+                    {
+                        raw = await File.ReadAllTextAsync(url, Encoding.UTF8);
+                    }
+                    else
+                    {
+                        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                        request.Headers.TryAddWithoutValidation("Cache-Control", "no-cache");
+                        request.Headers.TryAddWithoutValidation("Pragma", "no-cache");
+                        using var response = await Http.SendAsync(request);
+                        response.EnsureSuccessStatusCode();
+                        raw = await response.Content.ReadAsStringAsync();
+                    }
                 }
                 catch (Exception ex)
                 {

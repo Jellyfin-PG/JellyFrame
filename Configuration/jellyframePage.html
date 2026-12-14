@@ -319,6 +319,50 @@
                     </div>
                 </div>
 
+                <!-- AI Assistant Configuration Card -->
+                <div class="mui-card">
+                    <div class="mui-card-header">
+                        <h3 class="mui-card-title">AI Assistant (LLM)</h3>
+                        <p class="mui-card-subtitle">Configure an AI provider (OpenAI, Claude, Gemini, or self-hosted OpenAI-compatible API) to generate or update mods and themes. API keys are encrypted at rest with AES-256-GCM + SHA-512.</p>
+                    </div>
+
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:14px;">
+                        <div>
+                            <label class="mui-label" for="aiProvider" style="display:block;font-size:0.85rem;margin-bottom:6px;">Provider</label>
+                            <select id="aiProvider" class="emby-select" style="width:100%;">
+                                <option value="none">Disabled</option>
+                                <option value="openai">OpenAI (ChatGPT)</option>
+                                <option value="anthropic">Anthropic (Claude)</option>
+                                <option value="gemini">Google (Gemini)</option>
+                                <option value="custom">Self-Hosted / Custom (OpenAI-Compatible)</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="mui-label" for="aiModel" style="display:block;font-size:0.85rem;margin-bottom:6px;">Model</label>
+                            <input type="text" id="aiModel" class="emby-input" placeholder="e.g. gpt-4o / claude-sonnet-4-20250514 / gemini-2.5-flash" style="width:100%;" />
+                        </div>
+                    </div>
+
+                    <div id="aiCustomUrlGroup" style="display:none;margin-bottom:14px;">
+                        <label class="mui-label" for="aiBaseUrl" style="display:block;font-size:0.85rem;margin-bottom:6px;">Self-Hosted Base URL</label>
+                        <input type="url" id="aiBaseUrl" class="emby-input" placeholder="http://localhost:11434/v1" style="width:100%;" />
+                    </div>
+
+                    <div style="margin-bottom:16px;">
+                        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+                            <label class="mui-label" for="aiApiKey" style="font-size:0.85rem;">API Key</label>
+                            <span id="aiKeyBadge" style="font-size:0.75rem;color:#66bb6a;"></span>
+                        </div>
+                        <input type="password" id="aiApiKey" class="emby-input" placeholder="Enter new API key (leave blank to keep saved key)" style="width:100%;" autocomplete="off" />
+                    </div>
+
+                    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+                        <button type="button" id="btnSaveAiConfig" class="mui-btn-primary">Save AI Settings</button>
+                        <button type="button" id="btnTestAiConfig" class="emby-button raised" style="padding:8px 18px;">Test Connection</button>
+                        <span id="aiSaveStatus" style="font-size:0.875rem;font-weight:500;"></span>
+                    </div>
+                </div>
+
             </div>
         </div>
 
@@ -582,7 +626,83 @@ function fetchServerVersion() {
             el('saveStatus').textContent = 'Failed to load configuration.';
             el('saveStatus').style.color = '#ef5350';
         });
+
+        loadAiStatus();
     }
+
+    function syncAiProviderUi() {
+        var prov = el('aiProvider').value;
+        el('aiCustomUrlGroup').style.display = prov === 'custom' ? 'block' : 'none';
+        var placeholders = {
+            openai: 'gpt-4o',
+            anthropic: 'claude-sonnet-4-20250514',
+            gemini: 'gemini-2.5-flash',
+            custom: 'llama3.2'
+        };
+        if (placeholders[prov]) el('aiModel').placeholder = placeholders[prov];
+    }
+
+    function loadAiStatus() {
+        ApiClient.ajax({ type: 'GET', url: ApiClient.getUrl('JellyFrame/api/ai/status'), dataType: 'json' }).then(function (raw) {
+            var res = typeof raw === 'string' ? JSON.parse(raw) : raw;
+            el('aiProvider').value = res.provider || res.Provider || 'none';
+            el('aiModel').value = res.model || res.Model || '';
+            el('aiBaseUrl').value = res.baseUrl || res.BaseUrl || '';
+            el('aiApiKey').value = '';
+            var hasKey = !!(res.hasKey || res.HasKey);
+            var hint = res.keyHint || res.KeyHint || '';
+            el('aiKeyBadge').textContent = hasKey ? ('Encrypted key saved (' + hint + ')') : 'No key saved';
+            el('aiKeyBadge').style.color = hasKey ? '#66bb6a' : 'rgba(255,255,255,0.5)';
+            syncAiProviderUi();
+        }).catch(function () { });
+    }
+
+    el('aiProvider').addEventListener('change', syncAiProviderUi);
+
+    el('btnSaveAiConfig').addEventListener('click', function () {
+        var status = el('aiSaveStatus');
+        status.textContent = 'Saving AI settings...';
+        status.style.color = '';
+        ApiClient.ajax({
+            type: 'POST',
+            url: ApiClient.getUrl('JellyFrame/api/ai/config'),
+            data: JSON.stringify({
+                provider: el('aiProvider').value,
+                model: el('aiModel').value.trim(),
+                baseUrl: el('aiBaseUrl').value.trim(),
+                apiKey: el('aiApiKey').value
+            }),
+            contentType: 'application/json',
+            dataType: 'json'
+        }).then(function () {
+            status.textContent = 'AI settings saved (encrypted).';
+            status.style.color = '#66bb6a';
+            loadAiStatus();
+        }).catch(function () {
+            status.textContent = 'Failed to save AI settings.';
+            status.style.color = '#ef5350';
+        });
+    });
+
+    el('btnTestAiConfig').addEventListener('click', function () {
+        var status = el('aiSaveStatus');
+        status.textContent = 'Testing connection...';
+        status.style.color = '';
+        ApiClient.ajax({
+            type: 'POST',
+            url: ApiClient.getUrl('JellyFrame/api/ai/test'),
+            dataType: 'json'
+        }).then(function (raw) {
+            var res = typeof raw === 'string' ? JSON.parse(raw) : raw;
+            status.textContent = (res && (res.message || res.Message)) || 'Connected!';
+            status.style.color = '#66bb6a';
+        }).catch(function (xhr) {
+            var msg = 'Connection failed.';
+            try { if (xhr && xhr.responseText) { var e = JSON.parse(xhr.responseText); msg = e.message || e.Message || msg; } } catch (ex) { }
+            status.textContent = msg;
+            status.style.color = '#ef5350';
+        });
+    });
 
     // Bind Toggle Event
     el('loomToggle').addEventListener('click', function () {

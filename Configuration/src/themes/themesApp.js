@@ -171,7 +171,22 @@
 
     var jftPageEl = document.querySelector('.jfThemePage');
     if (jftPageEl) {
-        jftPageEl.addEventListener('viewshow', initThemesPage);
+        jftPageEl.addEventListener('viewshow', function () {
+            initThemesPage();
+            if (window.JellyFrameAi) {
+                window.JellyFrameAi.checkStatus().then(function (ok) {
+                    var genBtn = el('jft-btnAiGenerate');
+                    if (genBtn) genBtn.style.display = ok ? 'inline-flex' : 'none';
+                    if (ok && !genBtn.__aiWired) {
+                        genBtn.__aiWired = true;
+                        genBtn.addEventListener('click', function () {
+                            window.JellyFrameAi.openModal({ kind: 'theme', onApplied: initThemesPage });
+                        });
+                    }
+                    render();
+                });
+            }
+        });
     }
 
     el('jft-btnLoad').addEventListener('click', function () {
@@ -425,6 +440,24 @@
             openPreviewModal(theme);
         });
         btnRow.appendChild(infoBtn);
+
+        if (window.JellyFrameAi && window.JellyFrameAi._configured) {
+            var aiBtn = document.createElement('button');
+            aiBtn.type = 'button';
+            aiBtn.style.cssText = 'padding:6px 10px;font-size:0.75rem;font-weight:600;border-radius:8px;border:1px solid rgba(206,147,216,0.5);background:rgba(206,147,216,0.12);color:#ce93d8;cursor:pointer;pointer-events:auto;display:inline-flex;align-items:center;justify-content:center;transition:all 200ms;';
+            aiBtn.textContent = 'AI Update';
+            aiBtn.title = 'Update this theme with AI';
+            aiBtn.addEventListener('click', function (e) {
+                e.stopPropagation();
+                window.JellyFrameAi.openModal({
+                    kind: 'theme',
+                    targetId: theme.id,
+                    targetName: theme.name || theme.id,
+                    onApplied: initThemesPage
+                });
+            });
+            btnRow.appendChild(aiBtn);
+        }
 
         if (isActive && hasVars) {
             var cfgBtn = document.createElement('button');

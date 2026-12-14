@@ -222,8 +222,37 @@ function openCacheEditor(itemId, itemName, kind) {
     ].join(';');
     closeBtn.addEventListener('click', function () { overlay.remove(); });
 
+    var aiUpdateBtn = document.createElement('button');
+    aiUpdateBtn.type = 'button';
+    aiUpdateBtn.className = 'mui-btn-outlined';
+    aiUpdateBtn.style.cssText = 'display:none;padding:6px 14px;font-size:0.8125rem;border-color:rgba(206,147,216,0.55);color:#ce93d8;background:rgba(206,147,216,0.12);';
+    aiUpdateBtn.textContent = 'Update with AI';
+    aiUpdateBtn.addEventListener('click', function () {
+        if (!window.JellyFrameAi) return;
+        window.JellyFrameAi.openModal({
+            kind: kind,
+            targetId: itemId,
+            targetName: itemName,
+            onApplied: function () {
+                overlay.remove();
+                openCacheEditor(itemId, itemName, kind);
+            }
+        });
+    });
+
+    if (window.JellyFrameAi) {
+        if (window.JellyFrameAi._configured) {
+            aiUpdateBtn.style.display = 'inline-flex';
+        } else {
+            window.JellyFrameAi.checkStatus().then(function (ok) {
+                if (ok) aiUpdateBtn.style.display = 'inline-flex';
+            });
+        }
+    }
+
     header.appendChild(titleEl);
     header.appendChild(saveStatus);
+    header.appendChild(aiUpdateBtn);
     header.appendChild(saveBtn);
     header.appendChild(closeBtn);
 
