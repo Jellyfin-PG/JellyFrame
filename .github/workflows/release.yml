@@ -41,7 +41,8 @@ jobs:
           zip -j ../JellyFrame_${{ steps.version.outputs.VERSION }}.zip \
             Jellyfin.Plugin.JellyFrame.dll \
             Acornima.dll \
-            Jint.dll
+            Jint.dll \
+            LiteDB.dll
 
       - name: Compute MD5 checksum
         id: checksum
